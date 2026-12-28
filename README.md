@@ -83,3 +83,11 @@ The tests with real downloads need the three tools and use public posts. If one 
 ### Before you change something
 
 Read the [spec](.ai/specs/downloader.md) first. [AGENTS.md](AGENTS.md) says which records to update afterwards, and the [changelog](CHANGELOG.md) tells users what changed.
+
+### Licences
+
+The code is under the [MIT licence](LICENSE). The icons in `ref/` are not: they keep the terms of the sites they come from.
+
+- **App icon:** designed by [Magnific](https://www.magnific.com/icons)
+- **YouTube, Instagram and Twitter icons:** from [Flaticon](https://www.flaticon.com/). The logos are trademarks of their owners, and this app has no connection to them.
+- Rust libraries from crates.io, listed in `Cargo.lock`
