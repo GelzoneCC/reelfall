@@ -14,3 +14,4 @@ What changed for the person who uses Video Downloader, newest version first. The
 - "Show in folder" opens the folder with the saved video selected.
 - A failed download shows the reason, and says so when the site wants a login.
 - An app icon, on the window and on the program file.
+- A guide to the app, `README.md`.
