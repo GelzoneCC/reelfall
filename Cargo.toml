@@ -1,0 +1,12 @@
+[package]
+name = "vid-downloader"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = "0.38.1"
+rfd = "0.18.0"
+
+[build-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png", "ico"] }
+winresource = "0.1.34"
