@@ -13,7 +13,7 @@ What changed for the person who uses Video Downloader, newest version first. The
 - "×" clears the link.
 - The "Log" tab lists what you have downloaded, also after a restart, with buttons to find the file and copy the link.
 - Links to channels, profiles, albums and playlists are refused, so nothing large starts by accident.
-- A post with several videos or pictures saves all of them.
+- When a post holds several videos or pictures, you see a preview of each one and choose which to save. Without a choice, you get all of them.
 - Files go to the Downloads folder, or to another folder chosen with "Save to…".
 - The title, speed and progress show during a download, and "Cancel" stops it.
 - "Show in folder" opens the folder with the saved file selected.

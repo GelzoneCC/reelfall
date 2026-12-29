@@ -26,9 +26,10 @@ It is made for 64-bit Windows 11. If it does not start on another PC, install Mi
 
 1. Open the tab of the site and paste the link to a post. **×** clears it again.
 2. For YouTube, choose a **Quality**. The list shows what this video offers, and the best one is chosen already.
-3. To save somewhere other than your Downloads folder, press **Save to…**. The choice lasts until you close the app.
-4. Press **Download**, or Enter. You can use the other tabs in the meantime.
-5. When it is done, **Show in folder** opens the folder with the file selected.
+3. When a post on another site holds several videos or pictures, they appear with previews. Untick what you do not want, or press **None** and tick what you want. A large Facebook post takes a while to list.
+4. To save somewhere other than your Downloads folder, press **Save to…**. The choice lasts until you close the app.
+5. Press **Download**, or Enter. You can use the other tabs in the meantime.
+6. When it is done, **Show in folder** opens the folder with the file selected.
 
 **Cancel** stops a download. It leaves a file ending in `.part`, which you can delete.
 
@@ -43,7 +44,7 @@ The **Log** tab lists everything you have saved, newest first. It is kept in `%A
 | X | Posts, also with old `twitter.com` links | Videos and pictures | Profiles |
 | Facebook | Posts, reels, videos, photos and share links | Videos and pictures | Profiles, albums and stories |
 
-A post with several videos or pictures saves all of them. Facebook gives some pictures only in a smaller size to visitors without a login. Private posts and copy-protected videos do not work on any site.
+Facebook gives some pictures only in a smaller size to visitors without a login. Private posts and copy-protected videos do not work on any site.
 
 ### When it fails
 

@@ -3,7 +3,7 @@
 mod download;
 mod log;
 
-use download::{Event, Quality, Site, Task, site_of};
+use download::{Event, Item, Quality, Site, Task, may_hold_several, site_of};
 use eframe::egui;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -28,14 +28,17 @@ const SITES: [(Site, &str, &[u8]); 4] = [
     ),
 ];
 
+/// The width and height of an item in the list of a post's items.
+const PREVIEW_SIZE: f32 = 120.0;
+
 fn main() -> eframe::Result {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../ref/app.png"))
         .expect("bundled icon is a valid PNG");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(icon)
-            .with_inner_size([600.0, 360.0])
-            .with_min_inner_size([540.0, 320.0]),
+            .with_inner_size([660.0, 600.0])
+            .with_min_inner_size([540.0, 360.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -107,6 +110,13 @@ enum Status {
     Failed(String),
 }
 
+/// An item of a post, and whether to download it.
+struct Choice {
+    item: Item,
+    picked: bool,
+    preview: Option<egui::TextureHandle>,
+}
+
 /// The tab of one site.
 struct Panel {
     site: Site,
@@ -121,6 +131,11 @@ struct Panel {
     qualities: Vec<Quality>,
     /// Lines and frame rate. Kept for the next link, which may not offer it.
     wanted: Option<(u32, u32)>,
+    choices: Vec<Choice>,
+    /// Whether more choices may still come in.
+    listing: bool,
+    /// Whether the choices are known to be everything in the post.
+    complete: bool,
 }
 
 impl Panel {
@@ -130,13 +145,37 @@ impl Panel {
         offered.find(|q| Some((q.lines(), q.fps)) == self.wanted)
     }
 
+    fn picked(&self) -> usize {
+        self.choices.iter().filter(|c| c.picked).count()
+    }
+
+    /// The items to download. `None` means everything in the post, known or not.
+    fn items(&self) -> Option<Vec<Item>> {
+        let all = self.picked() == self.choices.len();
+        if all && (self.choices.is_empty() || !self.complete) {
+            return None;
+        }
+        let picked = self.choices.iter().filter(|c| c.picked);
+        Some(picked.map(|c| c.item.clone()).collect())
+    }
+
     fn link_changed(&mut self, ctx: &egui::Context) {
         self.qualities.clear();
+        self.choices.clear();
+        self.listing = false;
+        self.complete = false;
         self.lookup = None;
         let url = self.url.trim();
-        if self.site == Site::YouTube && site_of(url) == Some(Site::YouTube) {
-            let ctx = ctx.clone();
-            self.lookup = Some(Task::qualities(url, move || ctx.request_repaint()));
+        if site_of(url) != Some(self.site) {
+            return;
+        }
+        let ctx = ctx.clone();
+        let wake = move || ctx.request_repaint();
+        if self.site == Site::YouTube {
+            self.lookup = Some(Task::qualities(url, wake));
+        } else if may_hold_several(url) {
+            self.listing = true;
+            self.lookup = Some(Task::items(url, wake));
         }
     }
 
@@ -157,6 +196,7 @@ impl Panel {
             self.url.trim(),
             folder,
             self.quality(),
+            self.items(),
             wake,
         ));
         self.status = Status::Running {
@@ -179,11 +219,41 @@ impl Panel {
     }
 
     /// Takes in what the background work reported. Returns what to log.
-    fn update(&mut self) -> Option<log::Entry> {
+    fn update(&mut self, ctx: &egui::Context) -> Option<log::Entry> {
         while let Some(event) = self.lookup.as_ref().and_then(|t| t.events.try_recv().ok()) {
             match event {
                 Event::Qualities(qualities) => self.qualities = qualities,
-                Event::Done(_) => self.lookup = None,
+                Event::Item(item) => {
+                    // Instagram items come in the order of the post. On the other sites, two
+                    // programs list videos and pictures at the same time.
+                    let at = if item.video && self.site != Site::Instagram {
+                        self.choices.iter().filter(|c| c.item.video).count()
+                    } else {
+                        self.choices.len()
+                    };
+                    let choice = Choice {
+                        item,
+                        picked: true,
+                        preview: None,
+                    };
+                    self.choices.insert(at, choice);
+                }
+                Event::Listed(complete) => {
+                    self.listing = false;
+                    self.complete = complete;
+                }
+                Event::Preview(id, preview) => {
+                    let image =
+                        egui::ColorImage::from_rgba_unmultiplied(preview.size, &preview.rgba);
+                    let texture = ctx.load_texture(&id, image, egui::TextureOptions::LINEAR);
+                    if let Some(choice) = self.choices.iter_mut().find(|c| c.item.id == id) {
+                        choice.preview = Some(texture);
+                    }
+                }
+                Event::Done(_) => {
+                    self.lookup = None;
+                    self.listing = false;
+                }
                 _ => {}
             }
         }
@@ -221,7 +291,7 @@ impl Panel {
                     }
                 }
                 Event::Saved(path) => self.saved.push(path),
-                Event::Qualities(_) => {}
+                Event::Qualities(_) | Event::Item(_) | Event::Listed(_) | Event::Preview(..) => {}
                 Event::Done(result) => {
                     return self.finish(match result {
                         Ok(()) => Status::Done,
@@ -293,11 +363,25 @@ impl Panel {
                 entry = self.finish(Status::Idle);
             }
         } else {
-            // Until the lookup is done, it is unknown whether the wanted quality exists.
-            let ready = valid && (self.lookup.is_none() || self.wanted.is_none());
-            let clicked = ui
-                .add_enabled(ready, egui::Button::new("Download"))
-                .clicked();
+            let (picked, all) = (self.picked(), self.choices.len());
+            // Until the lookup is done, it is unknown whether the wanted quality exists, and
+            // which items are left besides the ones that are not picked.
+            let unknown = if self.site == Site::YouTube {
+                self.lookup.is_some() && self.wanted.is_some()
+            } else {
+                self.listing && picked < all
+            };
+            let ready = valid && !unknown && (picked > 0 || all == 0);
+            let mut clicked = false;
+            ui.horizontal(|ui| {
+                let text = if all > 1 && !(self.listing && picked == all) {
+                    format!("Download {picked} of {all}")
+                } else {
+                    "Download".to_owned()
+                };
+                clicked = ui.add_enabled(ready, egui::Button::new(text)).clicked();
+                self.choice_buttons_ui(ui);
+            });
             if ready && (clicked || entered) {
                 self.start(folder, ui.ctx());
             }
@@ -305,7 +389,83 @@ impl Panel {
 
         ui.separator();
         self.status_ui(ui);
+        self.choices_ui(ui, running);
         entry
+    }
+
+    fn choice_buttons_ui(&mut self, ui: &mut egui::Ui) {
+        if self.choices.len() > 1 {
+            for (text, picked) in [("All", true), ("None", false)] {
+                if ui.button(text).clicked() {
+                    self.choices.iter_mut().for_each(|c| c.picked = picked);
+                }
+            }
+        }
+        if self.listing {
+            ui.spinner();
+            ui.label(match self.choices.len() {
+                0 => "Looking what is in this post…".to_owned(),
+                n => format!("Looking what is in this post… {n} found"),
+            });
+        } else if self.lookup.is_none()
+            && !self.complete
+            && self.choices.is_empty()
+            && site_of(self.url.trim()) == Some(self.site)
+            && may_hold_several(self.url.trim())
+        {
+            ui.label("Could not look into this post. You get everything in it.");
+        }
+    }
+
+    /// Shows what is in the post, if there is something to choose.
+    fn choices_ui(&mut self, ui: &mut egui::Ui, running: bool) {
+        if self.choices.len() < 2 {
+            return;
+        }
+        let loading = self.lookup.is_some();
+        let gap = ui.spacing().item_spacing.x;
+        let columns = ((ui.available_width() + gap) / (PREVIEW_SIZE + gap)).floor() as usize;
+        let size = egui::Vec2::splat(PREVIEW_SIZE);
+        let grid = egui::ScrollArea::vertical()
+            .id_salt("choices")
+            .auto_shrink(false);
+        grid.show(ui, |ui| {
+            if running {
+                ui.disable();
+            }
+            for (row, choices) in self.choices.chunks_mut(columns.max(1)).enumerate() {
+                ui.horizontal(|ui| {
+                    for (column, choice) in choices.iter_mut().enumerate() {
+                        ui.vertical(|ui| {
+                            ui.set_width(PREVIEW_SIZE);
+                            if let Some(preview) = &choice.preview {
+                                let alpha = if choice.picked { 255 } else { 60 };
+                                let image = egui::Image::from_texture(preview)
+                                    .fit_to_exact_size(size)
+                                    .tint(egui::Color32::from_white_alpha(alpha))
+                                    .sense(egui::Sense::click());
+                                // The box keeps the checkboxes of a row on one line.
+                                let place = ui.allocate_space(size).1;
+                                if ui.put(place, image).clicked() {
+                                    choice.picked = !choice.picked;
+                                }
+                            } else if loading {
+                                ui.add_sized(size, egui::Spinner::new());
+                            } else {
+                                ui.add_sized(size, egui::Label::new("No preview"));
+                            }
+                            let number = row * columns.max(1) + column + 1;
+                            let kind = if choice.item.video {
+                                "Video"
+                            } else {
+                                "Picture"
+                            };
+                            ui.checkbox(&mut choice.picked, format!("{number}. {kind}"));
+                        });
+                    }
+                });
+            }
+        });
     }
 
     fn quality_ui(&mut self, ui: &mut egui::Ui, running: bool) {
@@ -414,6 +574,9 @@ impl App {
                 lookup: None,
                 qualities: Vec::new(),
                 wanted: None,
+                choices: Vec::new(),
+                listing: false,
+                complete: false,
             }),
             open: Some(0),
             folder: Path::new(&home).join("Downloads"),
@@ -498,9 +661,9 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         for i in 0..self.panels.len() {
-            if let Some(entry) = self.panels[i].update() {
+            if let Some(entry) = self.panels[i].update(ctx) {
                 self.record(entry);
             }
         }

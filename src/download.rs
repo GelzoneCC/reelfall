@@ -1,17 +1,20 @@
 //! Runs yt-dlp and gallery-dl as child processes and turns their output into [`Event`]s.
 
 use serde::Deserialize;
-use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// The longest side of a preview, in pixels.
+const PREVIEW_SIZE: u32 = 240;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Site {
@@ -46,7 +49,28 @@ pub enum Event {
     Saved(PathBuf),
     /// Every quality the video offers, best first.
     Qualities(Vec<Quality>),
+    /// One of the videos and pictures in a post.
+    Item(Item),
+    /// All items are known. `false` means that some may be missing.
+    Listed(bool),
+    /// A small image of the item with this id.
+    Preview(String, Preview),
     Done(Result<(), String>),
+}
+
+/// A video or picture in a post.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    /// The name that the tool which saves this item has for it.
+    pub id: String,
+    pub video: bool,
+    preview_url: String,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Preview {
+    pub size: [usize; 2],
+    pub rgba: Vec<u8>,
 }
 
 /// A frame size and frame rate that a video offers.
@@ -71,6 +95,11 @@ impl Quality {
 /// `None`, because the tools would download everything in them.
 pub fn site_of(url: &str) -> Option<Site> {
     post_of(url).map(|(site, _)| site)
+}
+
+/// Whether there can be several items to choose from behind this link.
+pub fn may_hold_several(url: &str) -> bool {
+    post_of(url).is_some_and(|(_, holds)| matches!(holds, Holds::Either | Holds::Unknown))
 }
 
 fn post_of(url: &str) -> Option<(Site, Holds)> {
@@ -138,24 +167,34 @@ pub struct Task {
 #[derive(Default)]
 struct Running {
     stopped: bool,
-    pid: Option<u32>,
+    pids: Vec<u32>,
 }
 
 impl Task {
-    /// Saves everything in the post. `quality` must be one that the video offers; `None`
-    /// means the best. `wake` is called after every event so the UI can repaint.
+    /// Saves the given items of the post, or everything in it. `quality` must be one that the
+    /// video offers; `None` means the best. `wake` is called after every event so the UI can
+    /// repaint.
     pub fn download(
         url: &str,
         folder: &Path,
         quality: Option<Quality>,
-        wake: impl Fn() + Send + 'static,
+        items: Option<Vec<Item>>,
+        wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         let (url, folder) = (url.to_owned(), folder.to_owned());
-        Self::spawn(wake, move |worker| worker.download(url, &folder, quality))
+        Self::spawn(wake, move |worker| {
+            worker.download(&url, &folder, quality, items.as_deref())
+        })
+    }
+
+    /// Lists what is in a post, with previews.
+    pub fn items(url: &str, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let url = url.to_owned();
+        Self::spawn(wake, move |worker| worker.list(&url))
     }
 
     /// Looks up which qualities a video offers.
-    pub fn qualities(url: &str, wake: impl Fn() + Send + 'static) -> Self {
+    pub fn qualities(url: &str, wake: impl Fn() + Send + Sync + 'static) -> Self {
         let mut command = yt_dlp();
         command
             .args(["--print", "%(formats.:.{width,height,fps,vcodec})j"])
@@ -170,14 +209,14 @@ impl Task {
     }
 
     fn spawn(
-        wake: impl Fn() + Send + 'static,
+        wake: impl Fn() + Send + Sync + 'static,
         work: impl FnOnce(&Worker) -> Result<(), String> + Send + 'static,
     ) -> Self {
         let running = Arc::new(Mutex::new(Running::default()));
         let (tx, events) = mpsc::channel();
         let worker = Worker {
             running: running.clone(),
-            saved: Cell::new(0),
+            saved: AtomicUsize::new(0),
             // Send errors only mean the UI has dropped this task.
             send: Box::new(move |event| {
                 let _ = tx.send(event);
@@ -196,10 +235,12 @@ impl Drop for Task {
     fn drop(&mut self) {
         let mut running = self.running.lock().unwrap();
         running.stopped = true;
-        if let Some(pid) = running.pid {
+        if !running.pids.is_empty() {
             // The tools do their real work in a child process, so stop the whole tree.
+            let pids = running.pids.iter().map(u32::to_string);
             let _ = Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .args(["/T", "/F"])
+                .args(pids.flat_map(|pid| ["/PID".to_owned(), pid]))
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .creation_flags(CREATE_NO_WINDOW)
@@ -210,8 +251,8 @@ impl Drop for Task {
 
 struct Worker {
     running: Arc<Mutex<Running>>,
-    saved: Cell<usize>,
-    send: Box<dyn Fn(Event) + Send>,
+    saved: AtomicUsize,
+    send: Box<dyn Fn(Event) + Send + Sync>,
 }
 
 impl Worker {
@@ -221,30 +262,33 @@ impl Worker {
 
     fn download(
         &self,
-        mut url: String,
+        url: &str,
         folder: &Path,
         quality: Option<Quality>,
+        items: Option<&[Item]>,
     ) -> Result<(), String> {
-        if let Some((_, Holds::Unknown)) = post_of(&url) {
-            url = self.follow(&url)?;
-        }
-        let (site, holds) = post_of(&url)
-            .filter(|(_, holds)| *holds != Holds::Unknown)
-            .ok_or(
-                "This link does not lead to a single post. The post may be private or deleted.",
-            )?;
+        let (url, site, holds) = self.find_post(url)?;
+        let ids = |video| {
+            items.map(|items| {
+                let of_kind = items.iter().filter(|item| item.video == video);
+                of_kind.map(|item| item.id.as_str()).collect::<Vec<_>>()
+            })
+        };
+        let (video_ids, picture_ids) = (ids(true), ids(false));
 
         let mut errors = Vec::new();
-        if holds != Holds::Pictures {
-            let mut command = videos(&url, folder, quality, holds == Holds::Either);
+        if holds != Holds::Pictures && video_ids.as_ref().is_none_or(|ids| !ids.is_empty()) {
+            let optional = holds == Holds::Either;
+            let mut command = videos(&url, folder, quality, optional, video_ids.as_deref());
             errors.extend(self.save(&mut command).err());
         }
-        if holds != Holds::Video {
+        if holds != Holds::Video && picture_ids.as_ref().is_none_or(|ids| !ids.is_empty()) {
             self.send(Event::Pictures);
-            errors.extend(self.save(&mut pictures(site, &url, folder)).err());
+            let mut command = pictures(site, &url, folder, picture_ids.as_deref());
+            errors.extend(self.save(&mut command).err());
         }
 
-        if self.saved.get() > 0 {
+        if self.saved.load(Ordering::Relaxed) > 0 {
             // One half of the post was found, so the other half may simply not exist.
             errors.retain(|e| !found_nothing(e));
         } else if errors.is_empty() {
@@ -254,6 +298,86 @@ impl Worker {
             Ok(())
         } else {
             Err(explain(&errors.join("\n\n")))
+        }
+    }
+
+    fn list(&self, url: &str) -> Result<(), String> {
+        let (url, site, holds) = self.find_post(url)?;
+        if holds != Holds::Either {
+            // There is only one item, so there is nothing to choose.
+            self.send(Event::Listed(true));
+            return Ok(());
+        }
+        let (queue, waiting) = mpsc::channel::<Item>();
+        let waiting = Mutex::new(waiting);
+        thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    loop {
+                        let next = waiting.lock().unwrap().recv();
+                        let Ok(item) = next else { break };
+                        if let Some(preview) = self.preview(&item.preview_url) {
+                            self.send(Event::Preview(item.id, preview));
+                        }
+                    }
+                });
+            }
+            let listers: Vec<_> = list_commands(site, &url)
+                .into_iter()
+                .map(|mut command| {
+                    let queue = queue.clone();
+                    scope.spawn(move || {
+                        self.run(&mut command, |line| {
+                            if let Some(item) = parse_item(line) {
+                                self.send(Event::Item(item.clone()));
+                                let _ = queue.send(item);
+                            }
+                        })
+                    })
+                })
+                .collect();
+            // The preview threads end once all listers have dropped their copy, too.
+            drop(queue);
+            let results: Vec<_> = listers.into_iter().map(|l| l.join().unwrap()).collect();
+            let complete = results.iter().all(|r| match r {
+                Ok(()) => true,
+                Err(e) => found_nothing(e),
+            });
+            self.send(Event::Listed(complete));
+        });
+        Ok(())
+    }
+
+    fn preview(&self, url: &str) -> Option<Preview> {
+        let mut command = Command::new("curl");
+        command
+            .args(["--silent", "--fail", "--location", "--max-time", "30"])
+            .args(["--", url]);
+        let child = self.start(&mut command).ok()?;
+        let pid = child.id();
+        let output = child.wait_with_output();
+        self.ended(pid);
+        let small = image::load_from_memory(&output.ok()?.stdout)
+            .ok()?
+            .thumbnail(PREVIEW_SIZE, PREVIEW_SIZE)
+            .to_rgba8();
+        Some(Preview {
+            size: [small.width() as usize, small.height() as usize],
+            rgba: small.into_raw(),
+        })
+    }
+
+    fn find_post(&self, url: &str) -> Result<(String, Site, Holds), String> {
+        let url = match post_of(url) {
+            Some((_, Holds::Unknown)) => self.follow(url)?,
+            _ => url.to_owned(),
+        };
+        match post_of(&url) {
+            Some((site, holds)) if holds != Holds::Unknown => Ok((url, site, holds)),
+            _ => Err(
+                "This link does not lead to a single post. The post may be private or deleted."
+                    .into(),
+            ),
         }
     }
 
@@ -275,37 +399,47 @@ impl Worker {
             if let Some(mut event) = parse_line(line) {
                 if let Event::Saved(path) = &mut event {
                     name_jpeg_correctly(path);
-                    self.saved.set(self.saved.get() + 1);
+                    self.saved.fetch_add(1, Ordering::Relaxed);
                 }
                 self.send(event);
             }
         })
     }
 
-    /// Runs one program to its end. Fails with the last error it printed.
-    fn run(&self, command: &mut Command, mut on_line: impl FnMut(&str)) -> Result<(), String> {
-        let program = command.get_program().to_string_lossy().into_owned();
-        let mut child = {
-            let mut running = self.running.lock().unwrap();
-            if running.stopped {
-                return Err("Stopped.".into());
-            }
-            let child = command
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-                .map_err(|e| match (e.kind(), program.as_str()) {
+    /// Starts one program, so that dropping the task stops it.
+    fn start(&self, command: &mut Command) -> Result<Child, String> {
+        let mut running = self.running.lock().unwrap();
+        if running.stopped {
+            return Err("Stopped.".into());
+        }
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| {
+                let program = command.get_program().to_string_lossy();
+                match (e.kind(), &*program) {
                     (io::ErrorKind::NotFound, "yt-dlp") => not_installed(&program, "yt-dlp.yt-dlp"),
                     (io::ErrorKind::NotFound, "gallery-dl") => {
                         not_installed(&program, "mikf.gallery-dl")
                     }
                     _ => format!("Could not start {program}: {e}"),
-                })?;
-            running.pid = Some(child.id());
-            child
-        };
+                }
+            })?;
+        running.pids.push(child.id());
+        Ok(child)
+    }
+
+    fn ended(&self, pid: u32) {
+        self.running.lock().unwrap().pids.retain(|p| *p != pid);
+    }
+
+    /// Runs one program to its end. Fails with the last error it printed.
+    fn run(&self, command: &mut Command, mut on_line: impl FnMut(&str)) -> Result<(), String> {
+        let mut child = self.start(command)?;
+        let program = command.get_program().to_string_lossy();
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
         let errors = thread::spawn(move || {
@@ -319,7 +453,7 @@ impl Worker {
         lines(stdout).for_each(|line| on_line(&line));
         let error = errors.join().unwrap_or_default();
         let status = child.wait();
-        self.running.lock().unwrap().pid = None;
+        self.ended(child.id());
         match status {
             Ok(status) if status.success() => Ok(()),
             Ok(status) if error.is_empty() => Err(format!("{program} failed ({status}).")),
@@ -342,12 +476,28 @@ fn yt_dlp() -> Command {
     command
 }
 
-/// Saves every video in a post. With `optional`, a post without any is not an error.
-fn videos(url: &str, folder: &Path, quality: Option<Quality>, optional: bool) -> Command {
+/// Limits yt-dlp to the videos or the pictures of a post, and to the given ids.
+fn only(video: bool, ids: Option<&[&str]>) -> [String; 3] {
+    // Only an item that has a video has a format.
+    let mut filter = if video { "format_id" } else { "!format_id" }.to_owned();
+    if let Some(ids) = ids {
+        filter += &format!(" & id ~= '^({})$'", ids.join("|"));
+    }
+    let ignore = "--ignore-no-formats-error".to_owned();
+    [ignore, "--match-filters".to_owned(), filter]
+}
+
+/// Saves the videos in a post. With `optional`, a post without any is not an error.
+fn videos(
+    url: &str,
+    folder: &Path,
+    quality: Option<Quality>,
+    optional: bool,
+    ids: Option<&[&str]>,
+) -> Command {
     let mut command = yt_dlp();
     if optional {
-        // Only an item that has a video has a format.
-        command.args(["--ignore-no-formats-error", "--match-filters", "format_id"]);
+        command.args(only(true, ids));
     }
     // yt-dlp skips a file that exists, so each chosen quality needs a name of its own.
     let suffix = quality.map_or(String::new(), |q| format!(" {}p{}", q.lines(), q.fps));
@@ -380,14 +530,14 @@ fn format_selector(quality: Option<Quality>) -> String {
     format!("bv*{video}+ba[ext=m4a]/bv*{video}+ba/b{video}")
 }
 
-/// Saves every picture in a post, but not the cover images of its videos.
-fn pictures(site: Site, url: &str, folder: &Path) -> Command {
+/// Saves the pictures in a post, but not the cover images of its videos.
+fn pictures(site: Site, url: &str, folder: &Path, ids: Option<&[&str]>) -> Command {
     if site == Site::Instagram {
         // gallery-dl needs a login here. To yt-dlp, a picture is a video without formats,
         // and the picture itself is the thumbnail.
         let mut command = yt_dlp();
         command
-            .args(["--ignore-no-formats-error", "--match-filters", "!format_id"])
+            .args(only(false, ids))
             .args(["--skip-download", "--write-thumbnail", "--no-simulate"])
             .args(["--output", "%(channel)s [%(id)s].%(ext)s"])
             .arg("--paths")
@@ -402,10 +552,16 @@ fn pictures(site: Site, url: &str, folder: &Path) -> Command {
         Site::X => ("{author[name]} [{tweet_id}_{num}].{extension}", "content"),
         _ => ("{username} [{id}].{extension}", "caption|title"),
     };
-    let mut command = Command::new("gallery-dl");
+    let mut command = gallery_dl();
+    if let Some(ids) = ids {
+        let filter = match site {
+            Site::X => format!("num in ({},)", ids.join(",")),
+            _ => format!("id in ('{}',)", ids.join("','")),
+        };
+        command.args(["--filter", &filter]);
+    }
     command
-        .args(["--config-ignore", "--no-mtime", "--option", "videos=false"])
-        .args(["--option", "output.stdout.encoding=utf-8"])
+        .arg("--no-mtime")
         .arg("--directory")
         .arg(folder)
         .args(["--filename", name])
@@ -413,9 +569,48 @@ fn pictures(site: Site, url: &str, folder: &Path) -> Command {
         .args(["--Print", &format!("prepare:TITLE|{{{title}:R\n/ /}}")])
         .args(["--Print", "after:FILE|{_path}"])
         .args(["--Print", "skip:FILE|{_path}"])
-        // gallery-dl knows this kind of link only by its other name.
-        .arg(url.replace("/story.php?", "/permalink.php?"));
+        .arg(gallery_dl_url(url));
     command
+}
+
+fn gallery_dl() -> Command {
+    let mut command = Command::new("gallery-dl");
+    command
+        .args(["--config-ignore", "--option", "videos=false"])
+        .args(["--option", "output.stdout.encoding=utf-8"])
+        // Otherwise all lines arrive together at the end.
+        .args(["--option", "output.stdout.line_buffering=true"]);
+    command
+}
+
+/// gallery-dl knows one kind of Facebook link only by its other name.
+fn gallery_dl_url(url: &str) -> String {
+    url.replace("/story.php?", "/permalink.php?")
+}
+
+/// The programs that list the items of a post, for [`parse_item`].
+fn list_commands(site: Site, url: &str) -> Vec<Command> {
+    let mut first = yt_dlp();
+    if site == Site::Instagram {
+        first.arg("--ignore-no-formats-error");
+    } else {
+        first.args(only(true, None));
+    }
+    first
+        .args(["--print", "video:ITEM|%(.{id,format_id,thumbnails})j"])
+        .args(["--", url]);
+    if site == Site::Instagram {
+        return vec![first];
+    }
+    let mut second = gallery_dl();
+    second
+        .arg("--print")
+        .arg(match site {
+            Site::X => "PICTURE|{num}|https://pbs.twimg.com/media/{filename}?format=jpg&name=small",
+            _ => "PICTURE|{id}|{url}",
+        })
+        .arg(gallery_dl_url(url));
+    vec![first, second]
 }
 
 /// Instagram gives many JPEG pictures a name that ends in .png, and yt-dlp keeps it.
@@ -464,6 +659,48 @@ fn parse_line(line: &str) -> Option<Event> {
         }
         _ => None,
     }
+}
+
+fn parse_item(line: &str) -> Option<Item> {
+    #[derive(Deserialize)]
+    struct Entry {
+        id: String,
+        format_id: Option<String>,
+        #[serde(default)]
+        thumbnails: Vec<Thumbnail>,
+    }
+    #[derive(Deserialize)]
+    struct Thumbnail {
+        url: String,
+    }
+    let (kind, rest) = line.split_once('|')?;
+    let item = match kind {
+        "ITEM" => {
+            let entry: Entry = serde_json::from_str(rest).ok()?;
+            // Instagram and X name the size in the link. Others may offer only a large one.
+            let small =
+                |t: &&Thumbnail| t.url.contains("_p320x320") || t.url.contains("name=small");
+            let thumbnails = &entry.thumbnails;
+            let thumbnail = thumbnails.iter().find(small).or(thumbnails.last());
+            Item {
+                id: entry.id,
+                video: entry.format_id.is_some(),
+                preview_url: thumbnail.map_or(String::new(), |t| t.url.clone()),
+            }
+        }
+        "PICTURE" => {
+            let (id, url) = rest.split_once('|')?;
+            Item {
+                id: id.to_owned(),
+                video: false,
+                preview_url: url.to_owned(),
+            }
+        }
+        _ => return None,
+    };
+    // Ids come from the site and end up in filter expressions, so accept only harmless ones.
+    let harmless = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    (!item.id.is_empty() && item.id.chars().all(harmless)).then_some(item)
 }
 
 /// Reads yt-dlp's list of formats. The same quality appears once per codec there.
@@ -737,6 +974,49 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_items_of_a_post() {
+        let item = |id: &str, video, preview_url: &str| {
+            Some(Item {
+                id: id.into(),
+                video,
+                preview_url: preview_url.into(),
+            })
+        };
+        assert_eq!(
+            parse_item(
+                r#"ITEM|{"id": "a-1_", "format_id": "hd", "thumbnails": [{"url": "u?stp=x_s150x150"}, {"url": "u?stp=x_p320x320_y"}, {"url": "u"}]}"#
+            ),
+            item("a-1_", true, "u?stp=x_p320x320_y")
+        );
+        assert_eq!(
+            parse_item(r#"ITEM|{"id": "b", "thumbnails": [{"url": "s"}, {"url": "l"}]}"#),
+            item("b", false, "l")
+        );
+        assert_eq!(
+            parse_item("PICTURE|2|https://p/m?a|b"),
+            item("2", false, "https://p/m?a|b")
+        );
+        assert_eq!(parse_item("PICTURE|') or exit('|https://p"), None);
+        assert_eq!(parse_item("[info] something"), None);
+    }
+
+    #[test]
+    fn asks_for_the_chosen_items_only() {
+        assert_eq!(only(true, None)[2], "format_id");
+        assert_eq!(
+            only(false, Some(&["a-1", "b"]))[2],
+            "!format_id & id ~= '^(a-1|b)$'"
+        );
+        let filter = |site, ids| {
+            let command = pictures(site, "https://e", Path::new("f"), Some(ids));
+            let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
+            args[args.iter().position(|a| *a == "--filter").unwrap() + 1].to_owned()
+        };
+        assert_eq!(filter(Site::X, &["2", "4"]), "num in (2,4,)");
+        assert_eq!(filter(Site::Facebook, &["12", "34"]), "id in ('12','34',)");
+    }
+
+    #[test]
     fn explains_login_errors() {
         assert!(explain("ERROR: [Instagram] x: login required").starts_with("The site wants"));
         assert_eq!(explain("ERROR: [X] No video found"), "[X] No video found");
@@ -765,7 +1045,7 @@ mod tests {
     fn download_for_real(name: &str, url: &str, videos: usize, pictures: usize) {
         let folder = temp_folder(name);
         for _ in 0..2 {
-            let (saved, title, result) = finish(&Task::download(url, &folder, None, || {}));
+            let (saved, title, result) = finish(&Task::download(url, &folder, None, None, || {}));
             println!("{title}\n{saved:#?}");
             result.unwrap();
             assert!(!title.is_empty());
@@ -782,7 +1062,80 @@ mod tests {
         std::fs::remove_dir_all(folder).unwrap();
     }
 
+    /// Lists a post, saves only the items at the given positions, and checks their ids.
+    fn choose_for_real(name: &str, url: &str, videos: usize, pictures: usize, choice: &[usize]) {
+        let lister = Task::items(url, || {});
+        let (mut items, mut previews, mut complete) = (Vec::new(), 0, false);
+        loop {
+            match lister.events.recv_timeout(Duration::from_secs(90)).unwrap() {
+                Event::Item(item) => items.push(item),
+                Event::Preview(_, preview) => {
+                    let [width, height] = preview.size;
+                    assert_eq!(preview.rgba.len(), width * height * 4);
+                    previews += 1;
+                }
+                Event::Listed(all) => complete = all,
+                Event::Done(result) => break result.unwrap(),
+                _ => {}
+            }
+        }
+        items.sort_by_key(|item| !item.video);
+        println!("{items:#?}");
+        assert!(complete);
+        assert_eq!(items.iter().filter(|item| item.video).count(), videos);
+        assert_eq!(
+            (items.len(), previews),
+            (videos + pictures, videos + pictures)
+        );
+
+        let folder = temp_folder(name);
+        let chosen: Vec<_> = choice.iter().map(|i| items[*i].clone()).collect();
+        let task = Task::download(url, &folder, None, Some(chosen.clone()), || {});
+        let (saved, _, result) = finish(&task);
+        result.unwrap();
+        assert_eq!(saved.len(), chosen.len());
+        for item in chosen {
+            // The file name ends in the id, in brackets. X counts the pictures of a post.
+            let is_it = |path: &&PathBuf| {
+                let name = path.file_stem().unwrap().to_str().unwrap();
+                name.ends_with(&format!("[{}]", item.id))
+                    || name.ends_with(&format!("_{}]", item.id))
+            };
+            let path = saved.iter().find(is_it).unwrap();
+            assert_eq!(path.extension().unwrap() == "mp4", item.video);
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
     // These need the network, yt-dlp and gallery-dl: cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn chooses_instagram_pictures() {
+        let url = "https://www.instagram.com/p/BoHk1haB5tM/";
+        choose_for_real("pick-ig-pics", url, 0, 5, &[1, 4]);
+    }
+
+    #[test]
+    #[ignore]
+    fn chooses_an_instagram_video() {
+        let url = "https://www.instagram.com/p/BQ0eAlwhDrw/";
+        choose_for_real("pick-ig-video", url, 3, 0, &[1]);
+    }
+
+    #[test]
+    #[ignore]
+    fn chooses_the_picture_beside_an_x_video() {
+        let url = "https://x.com/oshtru/status/1577855540407197696";
+        choose_for_real("pick-x", url, 1, 1, &[1]);
+    }
+
+    #[test]
+    #[ignore]
+    fn chooses_facebook_pictures() {
+        let url = "https://www.facebook.com/permalink.php?story_fbid=pfbid02P6zhg3UN71iAM1kiprstNfZuArXc83n5n1X842kPbsyQU6BdAUacgNsHw3LkmKasl&id=61558212601742";
+        choose_for_real("pick-fb", url, 0, 18, &[2, 9]);
+    }
+
     #[test]
     #[ignore]
     fn downloads_youtube() {
@@ -805,7 +1158,7 @@ mod tests {
         // One after the other into the same folder: the second must not count as saved already.
         let folder = temp_folder("quality");
         for (choice, expected) in [(None, qualities[0]), (Some(worst), worst)] {
-            let (saved, _, result) = finish(&Task::download(url, &folder, choice, || {}));
+            let (saved, _, result) = finish(&Task::download(url, &folder, choice, None, || {}));
             result.unwrap();
             let probe = Command::new("ffprobe")
                 .args(["-v", "error", "-select_streams", "v:0"])
@@ -852,7 +1205,7 @@ mod tests {
     #[ignore]
     fn reports_a_post_without_media() {
         let folder = temp_folder("x-text");
-        let task = Task::download("https://x.com/jack/status/20", &folder, None, || {});
+        let task = Task::download("https://x.com/jack/status/20", &folder, None, None, || {});
         let (saved, _, result) = finish(&task);
         assert!(saved.is_empty());
         assert_eq!(
@@ -898,7 +1251,7 @@ mod tests {
     fn dropping_stops_the_download() {
         let folder = temp_folder("drop");
         let url = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
-        let download = Task::download(url, &folder, None, || {});
+        let download = Task::download(url, &folder, None, None, || {});
         let start = Instant::now();
         while !matches!(
             download
