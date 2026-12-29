@@ -1,14 +1,15 @@
 #![windows_subsystem = "windows"]
 
 mod download;
+mod log;
 
-use download::{Download, Event, Site, site_of};
+use download::{Event, Quality, Site, Task, site_of};
 use eframe::egui;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const SITES: [(Site, &str, &[u8]); 3] = [
+const SITES: [(Site, &str, &[u8]); 4] = [
     (
         Site::YouTube,
         "YouTube",
@@ -19,10 +20,11 @@ const SITES: [(Site, &str, &[u8]); 3] = [
         "Instagram",
         include_bytes!("../ref/instagram.png"),
     ),
+    (Site::X, "X", include_bytes!("../ref/twitter.png")),
     (
-        Site::X,
-        "X",
-        include_bytes!("../ref/twitter.png"),
+        Site::Facebook,
+        "Facebook",
+        include_bytes!("../ref/facebook.png"),
     ),
 ];
 
@@ -32,8 +34,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(icon)
-            .with_inner_size([560.0, 320.0])
-            .with_min_inner_size([420.0, 280.0]),
+            .with_inner_size([600.0, 360.0])
+            .with_min_inner_size([540.0, 320.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -54,184 +56,483 @@ fn load_icon(ctx: &egui::Context, name: &str, png: &[u8]) -> egui::TextureHandle
     ctx.load_texture(name, image, egui::TextureOptions::LINEAR)
 }
 
+fn show_in_folder(path: &Path) {
+    // explorer needs the quotes around the path only, not the whole argument.
+    let _ = Command::new("explorer")
+        .raw_arg(format!("/select,\"{}\"", path.display()))
+        .spawn();
+}
+
+fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+fn describe(files: &[PathBuf]) -> String {
+    let videos = files
+        .iter()
+        .filter(|f| f.extension().is_some_and(|e| e == "mp4"))
+        .count();
+    match (videos, files.len() - videos) {
+        (videos, 0) => count(videos, "video"),
+        (0, pictures) => count(pictures, "picture"),
+        (videos, pictures) => {
+            format!(
+                "{} and {}",
+                count(videos, "video"),
+                count(pictures, "picture")
+            )
+        }
+    }
+}
+
+fn quality_name(quality: Quality) -> String {
+    let lines = quality.lines();
+    let alias = match lines {
+        4320 => " (8K)",
+        2160 => " (4K)",
+        1440 => " (2K)",
+        _ => "",
+    };
+    format!("{lines}p{alias}, {} fps", quality.fps)
+}
+
 enum Status {
     Idle,
-    Running { text: String, fraction: f32 },
+    /// The fraction is missing while there is no way to tell how much is left.
+    Running {
+        text: String,
+        fraction: Option<f32>,
+    },
     Done,
     Failed(String),
 }
 
-struct App {
-    icons: [egui::TextureHandle; 3],
+/// The tab of one site.
+struct Panel {
+    site: Site,
+    name: &'static str,
+    icon: egui::TextureHandle,
     url: String,
-    folder: PathBuf,
     title: String,
     saved: Vec<PathBuf>,
     status: Status,
-    download: Option<Download>,
+    download: Option<Task>,
+    lookup: Option<Task>,
+    qualities: Vec<Quality>,
+    /// Lines and frame rate. Kept for the next link, which may not offer it.
+    wanted: Option<(u32, u32)>,
+}
+
+impl Panel {
+    /// The wanted quality, if this video offers it. `None` means the best.
+    fn quality(&self) -> Option<Quality> {
+        let mut offered = self.qualities.iter().copied();
+        offered.find(|q| Some((q.lines(), q.fps)) == self.wanted)
+    }
+
+    fn link_changed(&mut self, ctx: &egui::Context) {
+        self.qualities.clear();
+        self.lookup = None;
+        let url = self.url.trim();
+        if self.site == Site::YouTube && site_of(url) == Some(Site::YouTube) {
+            let ctx = ctx.clone();
+            self.lookup = Some(Task::qualities(url, move || ctx.request_repaint()));
+        }
+    }
+
+    fn clear(&mut self, ctx: &egui::Context) {
+        self.url.clear();
+        self.title.clear();
+        self.saved.clear();
+        self.status = Status::Idle;
+        self.link_changed(ctx);
+    }
+
+    fn start(&mut self, folder: &Path, ctx: &egui::Context) {
+        self.title.clear();
+        self.saved.clear();
+        let ctx = ctx.clone();
+        let wake = move || ctx.request_repaint();
+        self.download = Some(Task::download(
+            self.url.trim(),
+            folder,
+            self.quality(),
+            wake,
+        ));
+        self.status = Status::Running {
+            text: "Looking up the post…".into(),
+            fraction: None,
+        };
+    }
+
+    /// Ends the download and returns what to log, if anything was saved.
+    fn finish(&mut self, status: Status) -> Option<log::Entry> {
+        self.download = None;
+        self.status = status;
+        (!self.saved.is_empty()).then(|| log::Entry {
+            time: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+            site: self.name.to_owned(),
+            title: self.title.clone(),
+            url: self.url.trim().to_owned(),
+            files: self.saved.clone(),
+        })
+    }
+
+    /// Takes in what the background work reported. Returns what to log.
+    fn update(&mut self) -> Option<log::Entry> {
+        while let Some(event) = self.lookup.as_ref().and_then(|t| t.events.try_recv().ok()) {
+            match event {
+                Event::Qualities(qualities) => self.qualities = qualities,
+                Event::Done(_) => self.lookup = None,
+                _ => {}
+            }
+        }
+        while let Some(event) = self
+            .download
+            .as_ref()
+            .and_then(|t| t.events.try_recv().ok())
+        {
+            match event {
+                Event::Title(title) => self.title = title,
+                Event::Progress {
+                    audio,
+                    fraction,
+                    bytes_per_sec,
+                } => {
+                    let what = if audio { "audio" } else { "video" };
+                    let speed = bytes_per_sec
+                        .map(|b| format!(" at {:.1} MB/s", b / 1e6))
+                        .unwrap_or_default();
+                    self.status = Status::Running {
+                        text: format!("Downloading {what}{speed}"),
+                        fraction: Some(fraction.unwrap_or(0.0)),
+                    };
+                }
+                Event::Processing => {
+                    self.status = Status::Running {
+                        text: "Finishing up…".into(),
+                        fraction: Some(1.0),
+                    }
+                }
+                Event::Pictures => {
+                    self.status = Status::Running {
+                        text: "Looking for pictures…".into(),
+                        fraction: None,
+                    }
+                }
+                Event::Saved(path) => self.saved.push(path),
+                Event::Qualities(_) => {}
+                Event::Done(result) => {
+                    return self.finish(match result {
+                        Ok(()) => Status::Done,
+                        Err(e) => Status::Failed(e),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns what to log, which happens here only when a download is cancelled.
+    fn ui(&mut self, ui: &mut egui::Ui, folder: &mut PathBuf) -> Option<log::Entry> {
+        let mut entry = None;
+        let running = self.download.is_some();
+
+        let mut entered = false;
+        let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+        // From the right, so that the link field gets the width that the button leaves.
+        let layout = egui::Layout::right_to_left(egui::Align::Center);
+        ui.allocate_ui_with_layout(row, layout, |ui| {
+            if ui
+                .add_enabled(!running && !self.url.is_empty(), egui::Button::new("×"))
+                .on_hover_text("Clear the link")
+                .clicked()
+            {
+                self.clear(ui.ctx());
+            }
+            let input = ui.add_enabled(
+                !running,
+                egui::TextEdit::singleline(&mut self.url)
+                    // Without this, all tabs would share one undo history.
+                    .id_salt(self.name)
+                    .hint_text(format!("Paste a link from {}", self.name))
+                    .desired_width(f32::INFINITY),
+            );
+            entered = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if input.changed() {
+                self.link_changed(ui.ctx());
+            }
+        });
+
+        let site = site_of(self.url.trim());
+        let valid = site == Some(self.site);
+        if !valid && !self.url.trim().is_empty() {
+            ui.label(match SITES.iter().find(|(s, ..)| Some(*s) == site) {
+                Some((_, other, _)) => format!("This link is from {other}. Use the {other} tab."),
+                None => format!("That isn't a link to a single {} post.", self.name),
+            });
+        }
+
+        if self.site == Site::YouTube && valid {
+            self.quality_ui(ui, running);
+        }
+
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!running, egui::Button::new("Save to…"))
+                .clicked()
+                && let Some(chosen) = rfd::FileDialog::new().set_directory(&folder).pick_folder()
+            {
+                *folder = chosen;
+            }
+            ui.add(egui::Label::new(folder.display().to_string()).truncate());
+        });
+
+        if running {
+            if ui.button("Cancel").clicked() {
+                entry = self.finish(Status::Idle);
+            }
+        } else {
+            // Until the lookup is done, it is unknown whether the wanted quality exists.
+            let ready = valid && (self.lookup.is_none() || self.wanted.is_none());
+            let clicked = ui
+                .add_enabled(ready, egui::Button::new("Download"))
+                .clicked();
+            if ready && (clicked || entered) {
+                self.start(folder, ui.ctx());
+            }
+        }
+
+        ui.separator();
+        self.status_ui(ui);
+        entry
+    }
+
+    fn quality_ui(&mut self, ui: &mut egui::Ui, running: bool) {
+        ui.horizontal(|ui| {
+            ui.label("Quality");
+            if self.lookup.is_some() {
+                ui.spinner();
+                ui.label("Looking up what this video offers…");
+                return;
+            }
+            if self.qualities.is_empty() {
+                ui.label("Could not look up the choices. You get the best one.");
+                return;
+            }
+            let best = format!("Best: {}", quality_name(self.qualities[0]));
+            let mut choice = self.quality().map(|q| (q.lines(), q.fps));
+            let before = choice;
+            ui.add_enabled_ui(!running, |ui| {
+                egui::ComboBox::from_id_salt("quality")
+                    .width(200.0)
+                    .selected_text(self.quality().map_or(best.clone(), quality_name))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut choice, None, best);
+                        for q in &self.qualities {
+                            let value = Some((q.lines(), q.fps));
+                            ui.selectable_value(&mut choice, value, quality_name(*q));
+                        }
+                    });
+            });
+            if choice != before {
+                self.wanted = choice;
+            }
+        });
+    }
+
+    fn status_ui(&self, ui: &mut egui::Ui) {
+        if !self.title.is_empty() && !matches!(self.status, Status::Idle) {
+            ui.add(egui::Label::new(egui::RichText::new(&self.title).strong()).truncate());
+        }
+        match &self.status {
+            Status::Idle => return,
+            Status::Running {
+                text,
+                fraction: Some(fraction),
+            } => {
+                ui.label(text);
+                ui.add(egui::ProgressBar::new(*fraction).show_percentage());
+                return;
+            }
+            Status::Running {
+                text,
+                fraction: None,
+            } => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(text);
+                    if !self.saved.is_empty() {
+                        ui.label(format!("Saved so far: {}.", describe(&self.saved)));
+                    }
+                });
+                return;
+            }
+            Status::Done | Status::Failed(_) => {}
+        }
+        if let Some(path) = self.saved.last() {
+            ui.horizontal(|ui| {
+                ui.label(format!("Saved {}.", describe(&self.saved)));
+                if ui.button("Show in folder").clicked() {
+                    show_in_folder(path);
+                }
+            });
+        }
+        if let Status::Failed(error) = &self.status {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            });
+        }
+    }
+}
+
+struct App {
+    panels: [Panel; 4],
+    /// The open tab: a panel, or the log when `None`.
+    open: Option<usize>,
+    folder: PathBuf,
+    log_path: PathBuf,
+    /// Oldest first, like the file.
+    log: Vec<log::Entry>,
+    log_error: Option<String>,
 }
 
 impl App {
     fn new(ctx: &egui::Context) -> Self {
         let home = std::env::var_os("USERPROFILE").unwrap_or_default();
+        let log_path = log::default_path();
         Self {
-            icons: SITES.map(|(_, name, png)| load_icon(ctx, name, png)),
-            url: String::new(),
+            panels: SITES.map(|(site, name, png)| Panel {
+                site,
+                name,
+                icon: load_icon(ctx, name, png),
+                url: String::new(),
+                title: String::new(),
+                saved: Vec::new(),
+                status: Status::Idle,
+                download: None,
+                lookup: None,
+                qualities: Vec::new(),
+                wanted: None,
+            }),
+            open: Some(0),
             folder: Path::new(&home).join("Downloads"),
-            title: String::new(),
-            saved: Vec::new(),
-            status: Status::Idle,
-            download: None,
+            log: log::load(&log_path),
+            log_path,
+            log_error: None,
         }
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
-        self.title.clear();
-        self.saved.clear();
-        let ctx = ctx.clone();
-        match Download::start(self.url.trim(), &self.folder, move || ctx.request_repaint()) {
-            Ok(download) => {
-                self.download = Some(download);
-                self.status = Status::Running {
-                    text: "Looking up the video…".into(),
-                    fraction: 0.0,
-                };
-            }
-            Err(e) => self.status = Status::Failed(e),
+    fn record(&mut self, entry: log::Entry) {
+        if let Err(e) = log::append(&self.log_path, &entry) {
+            self.log_error = Some(format!(
+                "Could not write to {}: {e}",
+                self.log_path.display()
+            ));
         }
+        self.log.push(entry);
     }
 
-    fn handle(&mut self, event: Event) {
-        match event {
-            Event::Title(title) => self.title = title,
-            Event::Progress {
-                audio,
-                fraction,
-                bytes_per_sec,
-            } => {
-                let what = if audio { "audio" } else { "video" };
-                let speed = bytes_per_sec
-                    .map(|b| format!(" at {:.1} MB/s", b / 1e6))
-                    .unwrap_or_default();
-                self.status = Status::Running {
-                    text: format!("Downloading {what}{speed}"),
-                    fraction: fraction.unwrap_or(0.0),
-                };
-            }
-            Event::Processing => {
-                self.status = Status::Running {
-                    text: "Finishing up…".into(),
-                    fraction: 1.0,
+    fn tabs_ui(&mut self, ui: &mut egui::Ui) {
+        let tab = |ui: &mut egui::Ui, icon: Option<&egui::TextureHandle>, name, selected| {
+            let color = if selected {
+                ui.visuals().strong_text_color()
+            } else {
+                ui.visuals().weak_text_color()
+            };
+            let text = egui::RichText::new(name).size(16.0).color(color);
+            let button = match icon {
+                Some(icon) => {
+                    let image = egui::Image::from_texture(icon)
+                        .fit_to_exact_size(egui::Vec2::splat(20.0))
+                        .tint(color);
+                    egui::Button::image_and_text(image, text)
+                }
+                None => egui::Button::new(text),
+            };
+            ui.add(button.selected(selected).frame_when_inactive(false))
+                .clicked()
+        };
+        ui.horizontal(|ui| {
+            for (i, panel) in self.panels.iter().enumerate() {
+                if tab(ui, Some(&panel.icon), panel.name, self.open == Some(i)) {
+                    self.open = Some(i);
                 }
             }
-            Event::Saved(path) => self.saved.push(path),
-            Event::Done(result) => {
-                self.download = None;
-                self.status = match result {
-                    Ok(()) => Status::Done,
-                    Err(e) => Status::Failed(e),
-                };
+            if tab(ui, None, "Log", self.open.is_none()) {
+                self.open = None;
             }
+        });
+    }
+
+    fn log_ui(&self, ui: &mut egui::Ui) {
+        if self.log.is_empty() {
+            ui.label("Nothing downloaded yet.");
+            return;
         }
+        let height = ui.spacing().interact_size.y;
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(
+            ui,
+            height,
+            self.log.len(),
+            |ui, rows| {
+                for entry in self.log.iter().rev().skip(rows.start).take(rows.len()) {
+                    ui.horizontal(|ui| {
+                        if let Some(path) = entry.files.last()
+                            && ui.button("Show in folder").clicked()
+                        {
+                            show_in_folder(path);
+                        }
+                        if ui.button("Copy link").clicked() {
+                            ui.ctx().copy_text(entry.url.clone());
+                        }
+                        ui.weak(&entry.time);
+                        ui.label(&entry.site);
+                        ui.weak(describe(&entry.files));
+                        ui.add(egui::Label::new(&entry.title).truncate());
+                    });
+                }
+            },
+        );
     }
 }
 
 impl eframe::App for App {
     fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        while let Some(event) = self.download.as_ref().and_then(|d| d.events.try_recv().ok()) {
-            self.handle(event);
+        for i in 0..self.panels.len() {
+            if let Some(entry) = self.panels[i].update() {
+                self.record(entry);
+            }
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show(ui, |ui| {
-            let site = site_of(self.url.trim());
-            let running = self.download.is_some();
             ui.spacing_mut().item_spacing.y = 10.0;
-
-            ui.horizontal(|ui| {
-                for ((s, name, _), icon) in SITES.iter().zip(&self.icons) {
-                    let color = if site == Some(*s) {
-                        ui.visuals().strong_text_color()
-                    } else {
-                        ui.visuals().weak_text_color()
-                    };
-                    ui.add(
-                        egui::Image::from_texture(icon)
-                            .fit_to_exact_size(egui::vec2(24.0, 24.0))
-                            .tint(color),
-                    );
-                    ui.label(egui::RichText::new(*name).size(18.0).color(color));
-                    ui.add_space(8.0);
-                }
-            });
-
-            let input = ui.add_enabled(
-                !running,
-                egui::TextEdit::singleline(&mut self.url)
-                    .hint_text("Paste a YouTube, Instagram or X link")
-                    .desired_width(f32::INFINITY),
-            );
-            let entered = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if site.is_none() && !self.url.trim().is_empty() {
-                ui.label("That isn't a link to a single YouTube, Instagram or X post.");
-            }
-
-            ui.horizontal(|ui| {
-                if ui.add_enabled(!running, egui::Button::new("Save to…")).clicked()
-                    && let Some(folder) = rfd::FileDialog::new()
-                        .set_directory(&self.folder)
-                        .pick_folder()
-                {
-                    self.folder = folder;
-                }
-                ui.add(egui::Label::new(self.folder.display().to_string()).truncate());
-            });
-
-            if running {
-                if ui.button("Cancel").clicked() {
-                    self.download = None;
-                    self.status = Status::Idle;
-                }
-            } else {
-                let clicked = ui
-                    .add_enabled(site.is_some(), egui::Button::new("Download"))
-                    .clicked();
-                if clicked || (entered && site.is_some()) {
-                    self.start(ui.ctx());
-                }
-            }
-
+            self.tabs_ui(ui);
             ui.separator();
-            if !self.title.is_empty() && !matches!(self.status, Status::Idle) {
-                ui.add(egui::Label::new(egui::RichText::new(&self.title).strong()).truncate());
+            if let Some(error) = &self.log_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
             }
-            match &self.status {
-                Status::Idle => {}
-                Status::Running { text, fraction } => {
-                    ui.label(text);
-                    ui.add(egui::ProgressBar::new(*fraction).show_percentage());
-                }
-                Status::Done => {
-                    ui.label(match self.saved.len() {
-                        1 => "Saved.".to_owned(),
-                        n => format!("Saved {n} videos."),
-                    });
-                    if let Some(path) = self.saved.last()
-                        && ui.button("Show in folder").clicked()
-                    {
-                        // explorer needs the quotes around the path only, not the whole argument.
-                        let _ = Command::new("explorer")
-                            .raw_arg(format!("/select,\"{}\"", path.display()))
-                            .spawn();
+            match self.open {
+                Some(i) => {
+                    if let Some(entry) = self.panels[i].ui(ui, &mut self.folder) {
+                        self.record(entry);
                     }
                 }
-                Status::Failed(error) => {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.colored_label(ui.visuals().error_fg_color, error);
-                    });
-                }
+                None => self.log_ui(ui),
             }
         });
+    }
+
+    /// Closing the window stops the downloads. What they saved until then still counts.
+    fn on_exit(&mut self) {
+        for i in 0..self.panels.len() {
+            if self.panels[i].download.is_some()
+                && let Some(entry) = self.panels[i].finish(Status::Idle)
+            {
+                self.record(entry);
+            }
+        }
     }
 }

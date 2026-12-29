@@ -1,50 +1,57 @@
 # Video Downloader
 
-A Windows app that saves the video from a YouTube, Instagram or X post. Paste the link, and it saves an MP4 in the best quality the site offers. Public posts need no login.
+A Windows app that saves the videos and pictures from a YouTube, Instagram, X or Facebook post. Paste the link and press Download. Public posts need no login.
 
-- [For users](#for-users): setting up, saving a video, and what to do when it fails
+- [For users](#for-users): setting up, saving a post, and what to do when it fails
 - [For developers](#for-developers): building, testing, and how the code is laid out
 
 ## For users
 
 ### Set up
 
-The app uses three free tools: yt-dlp, ffmpeg and Deno. Install all three once with this command in a terminal:
+The app uses four free tools: yt-dlp, ffmpeg, Deno and gallery-dl. Install them once with these commands in a terminal. The first one installs three of them:
 
 ```powershell
 winget install yt-dlp.yt-dlp
+winget install mikf.gallery-dl
 ```
+
+gallery-dl is only for pictures from X and Facebook. Everything else works without it.
 
 Then double-click `vid-downloader.exe`. The app itself needs no installation.
 
 It is made for 64-bit Windows 11. If it does not start on another PC, install Microsoft's [Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 
-### Save a video
+### Save a post
 
-1. Paste the link to a post. The icon of its site lights up.
-2. To save somewhere other than your Downloads folder, press **Save to…**. The choice lasts until you close the app.
-3. Press **Download**, or Enter.
-4. When it is done, **Show in folder** opens the folder with the video selected.
+1. Open the tab of the site and paste the link to a post. **×** clears it again.
+2. For YouTube, choose a **Quality**. The list shows what this video offers, and the best one is chosen already.
+3. To save somewhere other than your Downloads folder, press **Save to…**. The choice lasts until you close the app.
+4. Press **Download**, or Enter. You can use the other tabs in the meantime.
+5. When it is done, **Show in folder** opens the folder with the file selected.
 
 **Cancel** stops a download. It leaves a file ending in `.part`, which you can delete.
 
+The **Log** tab lists everything you have saved, newest first. It is kept in `%APPDATA%\vid-downloader\log.jsonl`; delete that file to empty it.
+
 ### Which links work
 
-| Site | Works | Does not work |
-|---|---|---|
-| YouTube | Videos, Shorts and live links | Channels and playlists |
-| Instagram | Posts and reels | Profiles and stories |
-| X | Posts, also with old `twitter.com` links | Profiles |
+| Site | Works | Saves | Does not work |
+|---|---|---|---|
+| YouTube | Videos, Shorts and live links | Video | Channels and playlists |
+| Instagram | Posts and reels | Videos and pictures | Profiles and stories |
+| X | Posts, also with old `twitter.com` links | Videos and pictures | Profiles |
+| Facebook | Posts, reels, videos, photos and share links | Videos and pictures | Profiles, albums and stories |
 
-A post with several videos saves all of them. Private posts and copy-protected videos do not work on any site.
+A post with several videos or pictures saves all of them. Facebook gives some pictures only in a smaller size to visitors without a login. Private posts and copy-protected videos do not work on any site.
 
 ### When it fails
 
 | What you see | What to do |
 |---|---|
-| "yt-dlp was not found" | Install the tools as above, then start the app again. If you start it from a terminal, open a new terminal first. |
+| "yt-dlp was not found" or "gallery-dl was not found" | Install the tools as above, then start the app again. If you start it from a terminal, open a new terminal first. |
 | "The site wants a login" | The post may be private or age-restricted, or the site may be limiting visitors without a login. For a public post, try again later. |
-| Another error, on a link that should work | The site may have changed. Run `winget upgrade yt-dlp.yt-dlp`, and try again. |
+| Another error, on a link that should work | The site may have changed. Run `winget upgrade yt-dlp.yt-dlp` and `winget upgrade mikf.gallery-dl`, and try again. |
 
 ### Good to know
 
@@ -52,7 +59,7 @@ Copyright applies to what you save, and the sites' own terms restrict downloadin
 
 ## For developers
 
-The app is written in Rust with [eframe](https://github.com/emilk/egui). It runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) in the background and reads its output, so it has no code of its own for any site ([DOWNLOADER-001](.ai/decisions/DOWNLOADER-001-run-yt-dlp-as-a-child-process.md)).
+The app is written in Rust with [eframe](https://github.com/emilk/egui). It runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [gallery-dl](https://github.com/mikf/gallery-dl) in the background and reads their output, so it does not read any site itself ([DOWNLOADER-001](.ai/decisions/DOWNLOADER-001-run-yt-dlp-as-a-child-process.md), [DOWNLOADER-003](.ai/decisions/DOWNLOADER-003-save-pictures-with-gallery-dl.md)).
 
 ### Build
 
@@ -68,13 +75,14 @@ You need Windows 11, [Rust](https://rustup.rs) 1.96 or newer, and the [Microsoft
 
 The finished app is `target\release\vid-downloader.exe`.
 
-The tests with real downloads need the three tools and use public posts. If one fails, first check that its post still exists. The window has no automated tests, so try a change there by hand.
+The tests with real downloads need the four tools and use public posts. If one fails, first check that its post still exists. The window has no automated tests, so try a change there by hand.
 
 ### Layout
 
 | Path | What is in it |
 |---|---|
-| `src/download.rs` | Checks links, runs yt-dlp and reads its output. All tests are here too. |
+| `src/download.rs` | Checks links, runs the tools and reads their output. Most tests are here too. |
+| `src/log.rs` | Keeps the list of finished downloads |
 | `src/main.rs` | The window |
 | `build.rs` | Makes the icon of the `.exe` from `ref/app.png` |
 | `ref/` | The icons. They are built into the app, so keep their names. |
@@ -89,5 +97,5 @@ Read the [spec](.ai/specs/downloader.md) first. [AGENTS.md](AGENTS.md) says whic
 The code is under the [MIT licence](LICENSE). The icons in `ref/` are not: they keep the terms of the sites they come from.
 
 - **App icon:** designed by [Magnific](https://www.magnific.com/icons)
-- **YouTube, Instagram and Twitter icons:** from [Flaticon](https://www.flaticon.com/). The logos are trademarks of their owners, and this app has no connection to them.
+- **YouTube, Instagram, Twitter and Facebook icons:** from [Flaticon](https://www.flaticon.com/). The logos are trademarks of their owners, and this app has no connection to them.
 - Rust libraries from crates.io, listed in `Cargo.lock`

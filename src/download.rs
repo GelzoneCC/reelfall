@@ -1,11 +1,15 @@
-//! Runs yt-dlp as a child process and turns its output into [`Event`]s.
+//! Runs yt-dlp and gallery-dl as child processes and turns their output into [`Event`]s.
 
+use serde::Deserialize;
+use std::cell::Cell;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -14,6 +18,17 @@ pub enum Site {
     YouTube,
     Instagram,
     X,
+    Facebook,
+}
+
+/// What a post can hold, judged by its link alone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Holds {
+    Video,
+    Pictures,
+    Either,
+    /// A short link, which has to be followed to find the post.
+    Unknown,
 }
 
 #[derive(Debug, PartialEq)]
@@ -26,13 +41,39 @@ pub enum Event {
     },
     /// Merging or converting after the download itself.
     Processing,
+    /// The videos are done, and the search for pictures starts.
+    Pictures,
     Saved(PathBuf),
+    /// Every quality the video offers, best first.
+    Qualities(Vec<Quality>),
     Done(Result<(), String>),
 }
 
-/// Recognizes links to a single post. Channels, profiles and playlists return
-/// `None`, because yt-dlp would download everything in them.
+/// A frame size and frame rate that a video offers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quality {
+    width: u32,
+    height: u32,
+    pub fps: u32,
+}
+
+impl Quality {
+    /// The number YouTube shows, such as 1080. It belongs to the 16:9 frame that the video
+    /// fits in, so a 3840x1600 film is 2160p and a 1080x1920 Short is 1080p.
+    pub fn lines(self) -> u32 {
+        let long = self.width.max(self.height);
+        let short = self.width.min(self.height);
+        short.max((long as f32 * 9.0 / 16.0).round() as u32)
+    }
+}
+
+/// Recognizes links to a single post. Channels, profiles, albums and playlists return
+/// `None`, because the tools would download everything in them.
 pub fn site_of(url: &str) -> Option<Site> {
+    post_of(url).map(|(site, _)| site)
+}
+
+fn post_of(url: &str) -> Option<(Site, Holds)> {
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
@@ -42,118 +83,351 @@ pub fn site_of(url: &str) -> Option<Site> {
     let host = host.to_ascii_lowercase();
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let has_post = |kinds: &[&str]| segments.windows(2).any(|w| kinds.contains(&w[0]));
+    let has_param = |name: &str| {
+        query
+            .split('&')
+            .any(|q| q.split_once('=').is_some_and(|(n, _)| n == name))
+    };
 
     match host.as_str() {
-        "youtu.be" if !segments.is_empty() => Some(Site::YouTube),
+        "youtu.be" if !segments.is_empty() => Some((Site::YouTube, Holds::Video)),
         "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com"
-            if has_post(&["shorts", "live"])
-                || (segments == ["watch"] && query.split('&').any(|q| q.starts_with("v="))) =>
+            if has_post(&["shorts", "live"]) || (segments == ["watch"] && has_param("v")) =>
         {
-            Some(Site::YouTube)
+            Some((Site::YouTube, Holds::Video))
         }
-        "instagram.com" | "www.instagram.com" if has_post(&["p", "reel", "reels", "tv"]) => {
-            Some(Site::Instagram)
+        "instagram.com" | "www.instagram.com" => {
+            if has_post(&["reel", "reels", "tv"]) {
+                Some((Site::Instagram, Holds::Video))
+            } else if has_post(&["p"]) {
+                Some((Site::Instagram, Holds::Either))
+            } else {
+                None
+            }
         }
         "x.com" | "www.x.com" | "mobile.x.com" | "twitter.com" | "www.twitter.com"
         | "mobile.twitter.com"
             if has_post(&["status"]) =>
         {
-            Some(Site::X)
+            Some((Site::X, Holds::Either))
+        }
+        "fb.watch" if !segments.is_empty() => Some((Site::Facebook, Holds::Unknown)),
+        "facebook.com" | "www.facebook.com" | "m.facebook.com" | "web.facebook.com" => {
+            let holds = match segments[..] {
+                ["share", _, ..] => Holds::Unknown,
+                ["reel", _, ..] | [_, "videos", _, ..] => Holds::Video,
+                ["watch", ..] if has_param("v") => Holds::Video,
+                ["photo" | "photo.php"] if has_param("fbid") => Holds::Pictures,
+                [_, "photos", _, _, ..] => Holds::Pictures,
+                [_, "posts", _, ..] | ["groups", _, "posts" | "permalink", _, ..] => Holds::Either,
+                ["permalink.php" | "story.php"] if has_param("story_fbid") => Holds::Either,
+                _ => return None,
+            };
+            Some((Site::Facebook, holds))
         }
         _ => None,
     }
 }
 
-/// A running download. Dropping it stops yt-dlp.
-pub struct Download {
-    pid: u32,
-    worker: JoinHandle<()>,
+/// Work running in the background. Dropping it stops the work.
+pub struct Task {
+    running: Arc<Mutex<Running>>,
     pub events: Receiver<Event>,
 }
 
-impl Download {
-    /// `wake` is called after every event so the UI can repaint.
-    pub fn start(
+#[derive(Default)]
+struct Running {
+    stopped: bool,
+    pid: Option<u32>,
+}
+
+impl Task {
+    /// Saves everything in the post. `quality` must be one that the video offers; `None`
+    /// means the best. `wake` is called after every event so the UI can repaint.
+    pub fn download(
         url: &str,
         folder: &Path,
+        quality: Option<Quality>,
         wake: impl Fn() + Send + 'static,
-    ) -> Result<Self, String> {
-        let mut child = Command::new("yt-dlp")
-            .args(["--ignore-config", "--encoding", "utf-8", "--no-playlist"])
-            // Best video; AAC audio when offered, because Opus in MP4 plays in fewer apps.
-            .args(["--format", "bv*+ba[ext=m4a]/bv*+ba/b"])
-            .args(["--merge-output-format", "mp4", "--remux-video", "mp4"])
-            .args(["--output", "%(title).150B [%(id)s].%(ext)s"])
-            .arg("--paths")
-            .arg(folder)
-            .args(["--progress", "--newline"])
-            .args([
-                "--progress-template",
-                "download:PROG|%(info.vcodec)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s",
-            ])
-            .args(["--progress-template", "postprocess:POST|"])
-            .args(["--print", "before_dl:TITLE|%(title)s"])
-            .args(["--print", "after_move:FILE|%(filepath)s"])
-            .args(["--", url])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::NotFound => "yt-dlp was not found. Install it by running \
-                     \"winget install yt-dlp.yt-dlp\" in a terminal, then restart this app."
-                    .to_owned(),
-                _ => format!("Could not start yt-dlp: {e}"),
-            })?;
+    ) -> Self {
+        let (url, folder) = (url.to_owned(), folder.to_owned());
+        Self::spawn(wake, move |worker| worker.download(url, &folder, quality))
+    }
 
-        let pid = child.id();
-        let stdout = child.stdout.take().expect("stdout is piped");
-        let stderr = child.stderr.take().expect("stderr is piped");
+    /// Looks up which qualities a video offers.
+    pub fn qualities(url: &str, wake: impl Fn() + Send + 'static) -> Self {
+        let mut command = yt_dlp();
+        command
+            .args(["--print", "%(formats.:.{width,height,fps,vcodec})j"])
+            .args(["--", url]);
+        Self::spawn(wake, move |worker| {
+            worker.run(&mut command, |line| {
+                if let Some(qualities) = parse_qualities(line) {
+                    worker.send(Event::Qualities(qualities));
+                }
+            })
+        })
+    }
+
+    fn spawn(
+        wake: impl Fn() + Send + 'static,
+        work: impl FnOnce(&Worker) -> Result<(), String> + Send + 'static,
+    ) -> Self {
+        let running = Arc::new(Mutex::new(Running::default()));
         let (tx, events) = mpsc::channel();
-
-        let worker = thread::spawn(move || {
-            let errors = thread::spawn(move || {
-                lines(stderr)
-                    .filter(|l| l.starts_with("ERROR:"))
-                    .last()
-                    .unwrap_or_default()
-            });
-            // Send errors only mean the UI has dropped this download.
-            for event in lines(stdout).filter_map(|l| parse_line(&l)) {
+        let worker = Worker {
+            running: running.clone(),
+            saved: Cell::new(0),
+            // Send errors only mean the UI has dropped this task.
+            send: Box::new(move |event| {
                 let _ = tx.send(event);
                 wake();
-            }
-            let error = errors.join().unwrap_or_default();
-            let result = match child.wait() {
-                Ok(status) if status.success() => Ok(()),
-                Ok(status) if error.is_empty() => Err(format!("yt-dlp failed ({status}).")),
-                Ok(_) => Err(explain(&error)),
-                Err(e) => Err(format!("Lost track of yt-dlp: {e}")),
-            };
-            let _ = tx.send(Event::Done(result));
-            wake();
+            }),
+        };
+        thread::spawn(move || {
+            let result = work(&worker);
+            worker.send(Event::Done(result));
         });
-
-        Ok(Self {
-            pid,
-            worker,
-            events,
-        })
+        Self { running, events }
     }
 }
 
-impl Drop for Download {
+impl Drop for Task {
     fn drop(&mut self) {
-        if !self.worker.is_finished() {
-            // yt-dlp.exe runs its real work in a child process, so stop the whole tree.
+        let mut running = self.running.lock().unwrap();
+        running.stopped = true;
+        if let Some(pid) = running.pid {
+            // The tools do their real work in a child process, so stop the whole tree.
             let _ = Command::new("taskkill")
-                .args(["/T", "/F", "/PID", &self.pid.to_string()])
+                .args(["/T", "/F", "/PID", &pid.to_string()])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .creation_flags(CREATE_NO_WINDOW)
                 .status();
         }
+    }
+}
+
+struct Worker {
+    running: Arc<Mutex<Running>>,
+    saved: Cell<usize>,
+    send: Box<dyn Fn(Event) + Send>,
+}
+
+impl Worker {
+    fn send(&self, event: Event) {
+        (self.send)(event);
+    }
+
+    fn download(
+        &self,
+        mut url: String,
+        folder: &Path,
+        quality: Option<Quality>,
+    ) -> Result<(), String> {
+        if let Some((_, Holds::Unknown)) = post_of(&url) {
+            url = self.follow(&url)?;
+        }
+        let (site, holds) = post_of(&url)
+            .filter(|(_, holds)| *holds != Holds::Unknown)
+            .ok_or(
+                "This link does not lead to a single post. The post may be private or deleted.",
+            )?;
+
+        let mut errors = Vec::new();
+        if holds != Holds::Pictures {
+            let mut command = videos(&url, folder, quality, holds == Holds::Either);
+            errors.extend(self.save(&mut command).err());
+        }
+        if holds != Holds::Video {
+            self.send(Event::Pictures);
+            errors.extend(self.save(&mut pictures(site, &url, folder)).err());
+        }
+
+        if self.saved.get() > 0 {
+            // One half of the post was found, so the other half may simply not exist.
+            errors.retain(|e| !found_nothing(e));
+        } else if errors.is_empty() {
+            return Err("There is no video or picture in this post.".into());
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(explain(&errors.join("\n\n")))
+        }
+    }
+
+    /// Finds the post behind a short link. Facebook refuses this to anything that claims to
+    /// be a browser, so keep curl's own name. Windows includes curl.
+    fn follow(&self, url: &str) -> Result<String, String> {
+        let mut target = String::new();
+        let mut command = Command::new("curl");
+        command
+            .args(["--silent", "--show-error", "--location", "--max-time", "30"])
+            .args(["--output", "NUL", "--write-out", "%{url_effective}"])
+            .args(["--", url]);
+        self.run(&mut command, |line| target = line.to_owned())?;
+        Ok(target)
+    }
+
+    fn save(&self, command: &mut Command) -> Result<(), String> {
+        self.run(command, |line| {
+            if let Some(mut event) = parse_line(line) {
+                if let Event::Saved(path) = &mut event {
+                    name_jpeg_correctly(path);
+                    self.saved.set(self.saved.get() + 1);
+                }
+                self.send(event);
+            }
+        })
+    }
+
+    /// Runs one program to its end. Fails with the last error it printed.
+    fn run(&self, command: &mut Command, mut on_line: impl FnMut(&str)) -> Result<(), String> {
+        let program = command.get_program().to_string_lossy().into_owned();
+        let mut child = {
+            let mut running = self.running.lock().unwrap();
+            if running.stopped {
+                return Err("Stopped.".into());
+            }
+            let child = command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map_err(|e| match (e.kind(), program.as_str()) {
+                    (io::ErrorKind::NotFound, "yt-dlp") => not_installed(&program, "yt-dlp.yt-dlp"),
+                    (io::ErrorKind::NotFound, "gallery-dl") => {
+                        not_installed(&program, "mikf.gallery-dl")
+                    }
+                    _ => format!("Could not start {program}: {e}"),
+                })?;
+            running.pid = Some(child.id());
+            child
+        };
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let stderr = child.stderr.take().expect("stderr is piped");
+        let errors = thread::spawn(move || {
+            lines(stderr)
+                .filter(|l| {
+                    l.starts_with("ERROR:") || l.starts_with("curl:") || l.contains("[error]")
+                })
+                .last()
+                .unwrap_or_default()
+        });
+        lines(stdout).for_each(|line| on_line(&line));
+        let error = errors.join().unwrap_or_default();
+        let status = child.wait();
+        self.running.lock().unwrap().pid = None;
+        match status {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) if error.is_empty() => Err(format!("{program} failed ({status}).")),
+            Ok(_) => Err(error.trim_start_matches("ERROR:").trim().to_owned()),
+            Err(e) => Err(format!("Lost track of {program}: {e}")),
+        }
+    }
+}
+
+fn not_installed(program: &str, package: &str) -> String {
+    format!(
+        "{program} was not found. Install it by running \"winget install {package}\" in a \
+         terminal, then restart this app."
+    )
+}
+
+fn yt_dlp() -> Command {
+    let mut command = Command::new("yt-dlp");
+    command.args(["--ignore-config", "--encoding", "utf-8", "--no-playlist"]);
+    command
+}
+
+/// Saves every video in a post. With `optional`, a post without any is not an error.
+fn videos(url: &str, folder: &Path, quality: Option<Quality>, optional: bool) -> Command {
+    let mut command = yt_dlp();
+    if optional {
+        // Only an item that has a video has a format.
+        command.args(["--ignore-no-formats-error", "--match-filters", "format_id"]);
+    }
+    // yt-dlp skips a file that exists, so each chosen quality needs a name of its own.
+    let suffix = quality.map_or(String::new(), |q| format!(" {}p{}", q.lines(), q.fps));
+    command
+        .args(["--format", &format_selector(quality)])
+        .args(["--merge-output-format", "mp4", "--remux-video", "mp4"])
+        .args(["--output", &format!("%(title).150B [%(id)s]{suffix}.%(ext)s")])
+        .arg("--paths")
+        .arg(folder)
+        .args(["--progress", "--newline"])
+        .args([
+            "--progress-template",
+            "download:PROG|%(info.vcodec)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s",
+        ])
+        .args(["--progress-template", "postprocess:POST|"])
+        .args(["--print", "before_dl:TITLE|%(title)s"])
+        .args(["--print", "after_move:FILE|%(filepath)s"])
+        .args(["--", url]);
+    command
+}
+
+/// AAC audio when offered, because Opus in MP4 plays in fewer apps.
+fn format_selector(quality: Option<Quality>) -> String {
+    let Some(Quality { height, fps, .. }) = quality else {
+        return "bv*+ba[ext=m4a]/bv*+ba/b".to_owned();
+    };
+    // Frame rates such as 59.94 are shown rounded.
+    let (low, high) = (fps as f32 - 0.5, fps as f32 + 0.5);
+    let video = format!("[height={height}][fps>={low}][fps<{high}]");
+    format!("bv*{video}+ba[ext=m4a]/bv*{video}+ba/b{video}")
+}
+
+/// Saves every picture in a post, but not the cover images of its videos.
+fn pictures(site: Site, url: &str, folder: &Path) -> Command {
+    if site == Site::Instagram {
+        // gallery-dl needs a login here. To yt-dlp, a picture is a video without formats,
+        // and the picture itself is the thumbnail.
+        let mut command = yt_dlp();
+        command
+            .args(["--ignore-no-formats-error", "--match-filters", "!format_id"])
+            .args(["--skip-download", "--write-thumbnail", "--no-simulate"])
+            .args(["--output", "%(channel)s [%(id)s].%(ext)s"])
+            .arg("--paths")
+            .arg(folder)
+            .args(["--print", "video:TITLE|Picture by %(channel)s"])
+            .args(["--print", "after_video:FILE|%(thumbnails.-1.filepath)s"])
+            .args(["--", url]);
+        return command;
+    }
+
+    let (name, title) = match site {
+        Site::X => ("{author[name]} [{tweet_id}_{num}].{extension}", "content"),
+        _ => ("{username} [{id}].{extension}", "caption|title"),
+    };
+    let mut command = Command::new("gallery-dl");
+    command
+        .args(["--config-ignore", "--no-mtime", "--option", "videos=false"])
+        .args(["--option", "output.stdout.encoding=utf-8"])
+        .arg("--directory")
+        .arg(folder)
+        .args(["--filename", name])
+        // Titles can have several lines; the replacement keeps them on one.
+        .args(["--Print", &format!("prepare:TITLE|{{{title}:R\n/ /}}")])
+        .args(["--Print", "after:FILE|{_path}"])
+        .args(["--Print", "skip:FILE|{_path}"])
+        // gallery-dl knows this kind of link only by its other name.
+        .arg(url.replace("/story.php?", "/permalink.php?"));
+    command
+}
+
+/// Instagram gives many JPEG pictures a name that ends in .png, and yt-dlp keeps it.
+fn name_jpeg_correctly(path: &mut PathBuf) {
+    let mut start = [0; 3];
+    let is_jpeg = File::open(&path)
+        .and_then(|mut f| f.read_exact(&mut start))
+        .is_ok()
+        && start == [0xFF, 0xD8, 0xFF];
+    let name = path.with_extension("jpg");
+    if is_jpeg && *path != name && fs::rename(&path, &name).is_ok() {
+        *path = name;
     }
 }
 
@@ -168,7 +442,8 @@ fn parse_line(line: &str) -> Option<Event> {
     let (kind, rest) = line.split_once('|')?;
     match kind {
         "TITLE" => Some(Event::Title(rest.to_owned())),
-        "FILE" => Some(Event::Saved(rest.into())),
+        // yt-dlp prints "NA" for an item it skipped.
+        "FILE" if rest != "NA" => Some(Event::Saved(rest.into())),
         "POST" => Some(Event::Processing),
         "PROG" => {
             let fields: Vec<&str> = rest.split('|').collect();
@@ -189,6 +464,40 @@ fn parse_line(line: &str) -> Option<Event> {
         }
         _ => None,
     }
+}
+
+/// Reads yt-dlp's list of formats. The same quality appears once per codec there.
+fn parse_qualities(json: &str) -> Option<Vec<Quality>> {
+    #[derive(Deserialize)]
+    struct Format {
+        width: Option<u32>,
+        height: Option<u32>,
+        fps: Option<f32>,
+        vcodec: Option<String>,
+    }
+    let formats: Vec<Format> = serde_json::from_str(json).ok()?;
+    let mut qualities: Vec<Quality> = formats
+        .iter()
+        .filter(|f| f.vcodec.as_deref() != Some("none"))
+        .filter_map(|f| {
+            Some(Quality {
+                width: f.width?,
+                height: f.height?,
+                fps: f.fps?.round() as u32,
+            })
+        })
+        .collect();
+    qualities.sort_by_key(|q| std::cmp::Reverse((q.lines(), q.fps)));
+    qualities.dedup_by_key(|q| (q.lines(), q.fps));
+    Some(qualities)
+}
+
+/// Tells "there is nothing of this kind in the post" from a real failure.
+fn found_nothing(error: &str) -> bool {
+    let error = error.to_lowercase();
+    ["no video found", "404: not found", "404 not found"]
+        .iter()
+        .any(|w| error.contains(w))
 }
 
 fn explain(error: &str) -> String {
@@ -214,17 +523,105 @@ mod tests {
 
     #[test]
     fn recognizes_single_posts() {
-        for (url, site) in [
-            ("https://www.youtube.com/watch?v=jNQXAC9IVRw", Site::YouTube),
-            ("https://www.youtube.com/watch?list=PL1&v=jNQXAC9IVRw", Site::YouTube),
-            ("https://youtu.be/jNQXAC9IVRw?si=abc", Site::YouTube),
-            ("https://youtube.com/shorts/abc123", Site::YouTube),
-            ("https://www.instagram.com/reel/Chunk8-jurw/", Site::Instagram),
-            ("https://www.instagram.com/someone/p/BQ0eAlwhDrw/?img_index=1", Site::Instagram),
-            ("https://x.com/oshtru/status/1577855540407197696", Site::X),
-            ("https://twitter.com/i/status/1577855540407197696#m", Site::X),
+        for (url, site, holds) in [
+            (
+                "https://www.youtube.com/watch?v=jNQXAC9IVRw",
+                Site::YouTube,
+                Holds::Video,
+            ),
+            (
+                "https://www.youtube.com/watch?list=PL1&v=jNQXAC9IVRw",
+                Site::YouTube,
+                Holds::Video,
+            ),
+            (
+                "https://youtu.be/jNQXAC9IVRw?si=abc",
+                Site::YouTube,
+                Holds::Video,
+            ),
+            (
+                "https://youtube.com/shorts/abc123",
+                Site::YouTube,
+                Holds::Video,
+            ),
+            (
+                "https://www.instagram.com/reel/Chunk8-jurw/",
+                Site::Instagram,
+                Holds::Video,
+            ),
+            (
+                "https://www.instagram.com/someone/p/BQ0eAlwhDrw/?img_index=1",
+                Site::Instagram,
+                Holds::Either,
+            ),
+            (
+                "https://x.com/oshtru/status/1577855540407197696",
+                Site::X,
+                Holds::Either,
+            ),
+            (
+                "https://twitter.com/i/status/1577855540407197696#m",
+                Site::X,
+                Holds::Either,
+            ),
+            (
+                "https://www.facebook.com/reel/1195289147628387",
+                Site::Facebook,
+                Holds::Video,
+            ),
+            (
+                "https://www.facebook.com/watch/?v=647537299265662",
+                Site::Facebook,
+                Holds::Video,
+            ),
+            (
+                "https://www.facebook.com/someone/videos/a-title/6668898/",
+                Site::Facebook,
+                Holds::Video,
+            ),
+            (
+                "https://www.facebook.com/photo/?fbid=1015&set=a.1",
+                Site::Facebook,
+                Holds::Pictures,
+            ),
+            (
+                "https://m.facebook.com/photo.php?fbid=1015",
+                Site::Facebook,
+                Holds::Pictures,
+            ),
+            (
+                "https://www.facebook.com/someone/photos/a.1/1015",
+                Site::Facebook,
+                Holds::Pictures,
+            ),
+            (
+                "https://www.facebook.com/someone/posts/pfbid02mf",
+                Site::Facebook,
+                Holds::Either,
+            ),
+            (
+                "https://www.facebook.com/groups/167/permalink/255/",
+                Site::Facebook,
+                Holds::Either,
+            ),
+            (
+                "https://m.facebook.com/story.php?story_fbid=101&id=722",
+                Site::Facebook,
+                Holds::Either,
+            ),
+            (
+                "https://www.facebook.com/share/p/19zLsGZiE7/",
+                Site::Facebook,
+                Holds::Unknown,
+            ),
+            (
+                "https://www.facebook.com/share/1YTNsCNR47/",
+                Site::Facebook,
+                Holds::Unknown,
+            ),
+            ("https://fb.watch/abc123/", Site::Facebook, Holds::Unknown),
         ] {
-            assert_eq!(site_of(url), Some(site), "{url}");
+            assert_eq!(post_of(url), Some((site, holds)), "{url}");
         }
     }
 
@@ -240,6 +637,12 @@ mod tests {
             "https://www.instagram.com/someone/",
             "https://www.instagram.com/reel/",
             "https://x.com/someone",
+            "https://www.facebook.com/someone",
+            "https://www.facebook.com/someone/photos/",
+            "https://www.facebook.com/someone/videos/",
+            "https://www.facebook.com/media/set/?set=a.1015",
+            "https://www.facebook.com/people/Someone/6157/",
+            "https://www.facebook.com/groups/167/",
             "https://example.com/watch?v=1",
             "https://youtube.com.example.com/watch?v=1",
             "--exec=calc",
@@ -274,7 +677,63 @@ mod tests {
             parse_line(r"FILE|C:\v\貓.mp4"),
             Some(Event::Saved(r"C:\v\貓.mp4".into()))
         );
+        assert_eq!(parse_line("FILE|NA"), None);
         assert_eq!(parse_line("[youtube] Extracting URL"), None);
+    }
+
+    #[test]
+    fn lists_each_quality_once_and_best_first() {
+        let json = r#"[
+            {"width": 48, "height": 27, "fps": 0.2, "vcodec": "none"},
+            {"vcodec": "none"},
+            {"width": 1280, "height": 720, "fps": 30, "vcodec": "avc1"},
+            {"width": 1280, "height": 720, "fps": 59.94, "vcodec": "avc1"},
+            {"width": 3840, "height": 1600, "fps": 60, "vcodec": "vp9"},
+            {"width": 1280, "height": 720, "fps": 60.0, "vcodec": "vp9"}
+        ]"#;
+        let found: Vec<_> = parse_qualities(json)
+            .unwrap()
+            .iter()
+            .map(|q| (q.lines(), q.fps))
+            .collect();
+        assert_eq!(found, [(2160, 60), (720, 60), (720, 30)]);
+        let short = Quality {
+            width: 1080,
+            height: 1920,
+            fps: 30,
+        };
+        assert_eq!(short.lines(), 1080);
+    }
+
+    #[test]
+    fn selects_the_chosen_quality() {
+        let quality = Quality {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+        };
+        assert!(
+            format_selector(Some(quality))
+                .starts_with("bv*[height=1080][fps>=59.5][fps<60.5]+ba[ext=m4a]/")
+        );
+    }
+
+    #[test]
+    fn names_only_jpeg_files_jpg() {
+        let folder = temp_folder("names");
+        for (name, start, expected) in [
+            ("a [1].png", b"\xFF\xD8\xFF\xE0", "a [1].jpg"),
+            ("b [2].png", b"\x89PNG", "b [2].png"),
+            ("c [3].jpg", b"\xFF\xD8\xFF\xE0", "c [3].jpg"),
+        ] {
+            let mut path = folder.join(name);
+            fs::write(&path, start).unwrap();
+            name_jpeg_correctly(&mut path);
+            assert_eq!(path, folder.join(expected));
+            assert!(path.exists());
+        }
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 3);
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
@@ -289,46 +748,149 @@ mod tests {
         folder
     }
 
-    fn download_for_real(name: &str, url: &str) {
-        let folder = temp_folder(name);
-        let download = Download::start(url, &folder, || {}).unwrap();
-        let mut saved = Vec::new();
-        let mut progressed = false;
+    /// Waits for the end and returns the saved files, the title and the result.
+    fn finish(task: &Task) -> (Vec<PathBuf>, String, Result<(), String>) {
+        let (mut saved, mut title) = (Vec::new(), String::new());
         loop {
-            match download.events.recv_timeout(Duration::from_secs(90)).unwrap() {
+            match task.events.recv_timeout(Duration::from_secs(90)).unwrap() {
                 Event::Saved(path) => saved.push(path),
-                Event::Progress { .. } => progressed = true,
-                Event::Done(result) => break result.unwrap(),
+                Event::Title(text) => title = text,
+                Event::Done(result) => return (saved, title, result),
                 _ => {}
             }
         }
-        assert!(progressed);
-        assert!(!saved.is_empty());
-        for path in &saved {
-            println!("{}", path.display());
-            assert_eq!(path.extension().unwrap(), "mp4");
-            assert!(path.metadata().unwrap().len() > 10_000);
+    }
+
+    /// Downloads twice, because the tools report files that exist already in another way.
+    fn download_for_real(name: &str, url: &str, videos: usize, pictures: usize) {
+        let folder = temp_folder(name);
+        for _ in 0..2 {
+            let (saved, title, result) = finish(&Task::download(url, &folder, None, || {}));
+            println!("{title}\n{saved:#?}");
+            result.unwrap();
+            assert!(!title.is_empty());
+            let mp4s = saved
+                .iter()
+                .filter(|p| p.extension().unwrap() == "mp4")
+                .count();
+            assert_eq!((mp4s, saved.len() - mp4s), (videos, pictures));
+            for path in &saved {
+                assert!(path.metadata().unwrap().len() > 10_000);
+            }
+            assert_eq!(std::fs::read_dir(&folder).unwrap().count(), saved.len());
         }
         std::fs::remove_dir_all(folder).unwrap();
     }
 
-    // These need the network and yt-dlp: cargo test -- --ignored
+    // These need the network, yt-dlp and gallery-dl: cargo test -- --ignored
     #[test]
     #[ignore]
     fn downloads_youtube() {
-        download_for_real("yt", "https://www.youtube.com/watch?v=jNQXAC9IVRw");
+        download_for_real("yt", "https://www.youtube.com/watch?v=jNQXAC9IVRw", 1, 0);
     }
 
     #[test]
     #[ignore]
-    fn downloads_instagram() {
-        download_for_real("ig", "https://www.instagram.com/reel/Chunk8-jurw/");
+    fn downloads_youtube_in_the_chosen_quality() {
+        let url = "https://www.youtube.com/watch?v=jNQXAC9IVRw";
+        let lookup = Task::qualities(url, || {});
+        let Event::Qualities(qualities) =
+            lookup.events.recv_timeout(Duration::from_secs(60)).unwrap()
+        else {
+            panic!("no qualities");
+        };
+        let worst = *qualities.last().unwrap();
+        assert!(worst.lines() < qualities[0].lines());
+
+        // One after the other into the same folder: the second must not count as saved already.
+        let folder = temp_folder("quality");
+        for (choice, expected) in [(None, qualities[0]), (Some(worst), worst)] {
+            let (saved, _, result) = finish(&Task::download(url, &folder, choice, || {}));
+            result.unwrap();
+            let probe = Command::new("ffprobe")
+                .args(["-v", "error", "-select_streams", "v:0"])
+                .args(["-show_entries", "stream=height", "-of", "csv=p=0"])
+                .arg(&saved[0])
+                .output()
+                .unwrap();
+            let height = String::from_utf8(probe.stdout).unwrap();
+            assert_eq!(height.trim(), expected.height.to_string());
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
     #[ignore]
-    fn downloads_x() {
-        download_for_real("x", "https://x.com/oshtru/status/1577855540407197696");
+    fn downloads_instagram_reel() {
+        download_for_real("ig", "https://www.instagram.com/reel/Chunk8-jurw/", 1, 0);
+    }
+
+    #[test]
+    #[ignore]
+    fn downloads_instagram_pictures() {
+        download_for_real("ig-pics", "https://www.instagram.com/p/BoHk1haB5tM/", 0, 5);
+    }
+
+    #[test]
+    #[ignore]
+    fn downloads_x_video_and_picture() {
+        download_for_real("x", "https://x.com/oshtru/status/1577855540407197696", 1, 1);
+    }
+
+    #[test]
+    #[ignore]
+    fn downloads_x_pictures() {
+        download_for_real(
+            "x-pics",
+            "https://x.com/perrypumas/status/894001459754180609",
+            0,
+            4,
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn reports_a_post_without_media() {
+        let folder = temp_folder("x-text");
+        let task = Task::download("https://x.com/jack/status/20", &folder, None, || {});
+        let (saved, _, result) = finish(&task);
+        assert!(saved.is_empty());
+        assert_eq!(
+            result.unwrap_err(),
+            "There is no video or picture in this post."
+        );
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn downloads_facebook_reel() {
+        download_for_real("fb", "https://www.facebook.com/reel/1195289147628387", 1, 0);
+    }
+
+    #[test]
+    #[ignore]
+    fn downloads_facebook_photo() {
+        let url = "https://www.facebook.com/photo/?fbid=10160743390456729";
+        download_for_real("fb-photo", url, 0, 1);
+    }
+
+    #[test]
+    #[ignore]
+    fn downloads_facebook_post_with_video() {
+        let url = "https://www.facebook.com/groups/1024490957622648/permalink/1396382447100162/";
+        download_for_real("fb-post", url, 1, 0);
+    }
+
+    #[test]
+    #[ignore]
+    fn downloads_facebook_share_link() {
+        download_for_real(
+            "fb-share",
+            "https://www.facebook.com/share/p/19zLsGZiE7/",
+            0,
+            1,
+        );
     }
 
     #[test]
@@ -336,10 +898,13 @@ mod tests {
     fn dropping_stops_the_download() {
         let folder = temp_folder("drop");
         let url = "https://www.youtube.com/watch?v=aqz-KE-bpKQ";
-        let download = Download::start(url, &folder, || {}).unwrap();
+        let download = Task::download(url, &folder, None, || {});
         let start = Instant::now();
         while !matches!(
-            download.events.recv_timeout(Duration::from_secs(60)).unwrap(),
+            download
+                .events
+                .recv_timeout(Duration::from_secs(60))
+                .unwrap(),
             Event::Progress { .. }
         ) {}
         println!("progress after {:?}", start.elapsed());
