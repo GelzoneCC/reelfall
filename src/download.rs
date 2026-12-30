@@ -231,8 +231,9 @@ impl Task {
     }
 }
 
-impl Drop for Task {
-    fn drop(&mut self) {
+impl Task {
+    /// Stops the work. [`Event::Done`] still follows, after everything that came before it.
+    pub fn stop(&self) {
         let mut running = self.running.lock().unwrap();
         running.stopped = true;
         if !running.pids.is_empty() {
@@ -246,6 +247,12 @@ impl Drop for Task {
                 .creation_flags(CREATE_NO_WINDOW)
                 .status();
         }
+    }
+}
+
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -1261,6 +1268,8 @@ mod tests {
             Event::Progress { .. }
         ) {}
         println!("progress after {:?}", start.elapsed());
+        download.stop();
+        assert!(finish(&download).2.is_err());
         drop(download);
         let size = || -> u64 {
             std::fs::read_dir(&folder)

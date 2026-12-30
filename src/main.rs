@@ -8,6 +8,7 @@ use eframe::egui;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 const SITES: [(Site, &str, &[u8]); 4] = [
     (
@@ -100,7 +101,6 @@ fn quality_name(quality: Quality) -> String {
 }
 
 enum Status {
-    Idle,
     /// The fraction is missing while there is no way to tell how much is left.
     Running {
         text: String,
@@ -108,6 +108,172 @@ enum Status {
     },
     Done,
     Failed(String),
+}
+
+/// A download, running or finished.
+struct Job {
+    /// The name of the site.
+    site: &'static str,
+    url: String,
+    folder: PathBuf,
+    quality: Option<Quality>,
+    items: Option<Vec<Item>>,
+    title: String,
+    saved: Vec<PathBuf>,
+    status: Status,
+    /// Missing once the download is finished.
+    task: Option<Task>,
+}
+
+impl Job {
+    fn start(&mut self, ctx: &egui::Context) {
+        let ctx = ctx.clone();
+        self.title.clear();
+        self.saved.clear();
+        self.status = Status::Running {
+            text: "Looking up the post…".into(),
+            fraction: None,
+        };
+        self.task = Some(Task::download(
+            &self.url,
+            &self.folder,
+            self.quality,
+            self.items.clone(),
+            move || ctx.request_repaint(),
+        ));
+    }
+
+    /// Ends the download and returns what to log, if anything was saved.
+    fn finish(&mut self, status: Status) -> Option<log::Entry> {
+        self.task = None;
+        self.status = status;
+        (!self.saved.is_empty()).then(|| log::Entry {
+            time: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+            site: self.site.to_owned(),
+            title: self.title.clone(),
+            url: self.url.clone(),
+            files: self.saved.clone(),
+        })
+    }
+
+    /// Stops the download. Returns what to log, because what it saved until now still counts.
+    fn stop(&mut self) -> Option<log::Entry> {
+        let task = self.task.take()?;
+        task.stop();
+        let mut status = Status::Failed("Cancelled.".into());
+        while let Ok(event) = task.events.recv_timeout(Duration::from_secs(2)) {
+            match event {
+                Event::Title(title) => self.title = title,
+                Event::Saved(path) => self.saved.push(path),
+                Event::Done(result) => {
+                    if result.is_ok() {
+                        status = Status::Done;
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+        self.finish(status)
+    }
+
+    /// Takes in what the background work reported. Returns what to log.
+    fn update(&mut self) -> Option<log::Entry> {
+        while let Some(event) = self.task.as_ref().and_then(|t| t.events.try_recv().ok()) {
+            match event {
+                Event::Title(title) => self.title = title,
+                Event::Progress {
+                    audio,
+                    fraction,
+                    bytes_per_sec,
+                } => {
+                    let what = if audio { "audio" } else { "video" };
+                    let speed = bytes_per_sec
+                        .map(|b| format!(" at {:.1} MB/s", b / 1e6))
+                        .unwrap_or_default();
+                    self.status = Status::Running {
+                        text: format!("Downloading {what}{speed}"),
+                        fraction: Some(fraction.unwrap_or(0.0)),
+                    };
+                }
+                Event::Processing => {
+                    self.status = Status::Running {
+                        text: "Finishing up…".into(),
+                        fraction: Some(1.0),
+                    }
+                }
+                Event::Pictures => {
+                    self.status = Status::Running {
+                        text: "Looking for pictures…".into(),
+                        fraction: None,
+                    }
+                }
+                Event::Saved(path) => self.saved.push(path),
+                Event::Qualities(_) | Event::Item(_) | Event::Listed(_) | Event::Preview(..) => {}
+                Event::Done(result) => {
+                    return self.finish(match result {
+                        Ok(()) => Status::Done,
+                        Err(e) => Status::Failed(e),
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns what to log, which happens here only when the download is cancelled.
+    fn ui(&mut self, ui: &mut egui::Ui) -> Option<log::Entry> {
+        let mut name = if self.title.is_empty() {
+            self.url.clone()
+        } else {
+            self.title.clone()
+        };
+        if let Some(quality) = self.quality {
+            name += &format!(" ({})", quality_name(quality));
+        }
+        ui.add(egui::Label::new(egui::RichText::new(name).strong()).truncate());
+
+        if let Status::Running { text, fraction } = &self.status {
+            let mut cancelled = false;
+            ui.horizontal(|ui| {
+                cancelled = ui.button("Cancel").clicked();
+                if fraction.is_none() {
+                    ui.spinner();
+                }
+                ui.label(text);
+                if fraction.is_none() && !self.saved.is_empty() {
+                    ui.label(format!("Saved so far: {}.", describe(&self.saved)));
+                }
+            });
+            if let Some(fraction) = fraction {
+                ui.add(egui::ProgressBar::new(*fraction).show_percentage());
+            }
+            if cancelled {
+                return self.stop();
+            }
+            return None;
+        }
+
+        let mut again = false;
+        ui.horizontal(|ui| {
+            if let Some(path) = self.saved.last() {
+                ui.label(format!("Saved {}.", describe(&self.saved)));
+                if ui.button("Show in folder").clicked() {
+                    show_in_folder(path);
+                }
+            }
+            if matches!(self.status, Status::Failed(_)) {
+                again = ui.button("Try again").clicked();
+            }
+        });
+        if let Status::Failed(error) = &self.status {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if again {
+            self.start(ui.ctx());
+        }
+        None
+    }
 }
 
 /// An item of a post, and whether to download it.
@@ -123,10 +289,6 @@ struct Panel {
     name: &'static str,
     icon: egui::TextureHandle,
     url: String,
-    title: String,
-    saved: Vec<PathBuf>,
-    status: Status,
-    download: Option<Task>,
     lookup: Option<Task>,
     qualities: Vec<Quality>,
     /// Lines and frame rate. Kept for the next link, which may not offer it.
@@ -136,6 +298,8 @@ struct Panel {
     listing: bool,
     /// Whether the choices are known to be everything in the post.
     complete: bool,
+    /// Oldest first.
+    jobs: Vec<Job>,
 }
 
 impl Panel {
@@ -179,47 +343,34 @@ impl Panel {
         }
     }
 
-    fn clear(&mut self, ctx: &egui::Context) {
+    /// Starts the download and makes room for the next link.
+    fn start(&mut self, folder: &Path, ctx: &egui::Context) {
+        let mut job = Job {
+            site: self.name,
+            url: self.url.trim().to_owned(),
+            folder: folder.to_owned(),
+            quality: self.quality(),
+            items: self.items(),
+            title: String::new(),
+            saved: Vec::new(),
+            status: Status::Done,
+            task: None,
+        };
+        job.start(ctx);
+        self.jobs.push(job);
         self.url.clear();
-        self.title.clear();
-        self.saved.clear();
-        self.status = Status::Idle;
         self.link_changed(ctx);
     }
 
-    fn start(&mut self, folder: &Path, ctx: &egui::Context) {
-        self.title.clear();
-        self.saved.clear();
-        let ctx = ctx.clone();
-        let wake = move || ctx.request_repaint();
-        self.download = Some(Task::download(
-            self.url.trim(),
-            folder,
-            self.quality(),
-            self.items(),
-            wake,
-        ));
-        self.status = Status::Running {
-            text: "Looking up the post…".into(),
-            fraction: None,
-        };
-    }
-
-    /// Ends the download and returns what to log, if anything was saved.
-    fn finish(&mut self, status: Status) -> Option<log::Entry> {
-        self.download = None;
-        self.status = status;
-        (!self.saved.is_empty()).then(|| log::Entry {
-            time: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
-            site: self.name.to_owned(),
-            title: self.title.clone(),
-            url: self.url.trim().to_owned(),
-            files: self.saved.clone(),
-        })
+    /// Whether a running download already writes the files that this link would.
+    fn already_running(&self) -> bool {
+        let (url, quality) = (self.url.trim(), self.quality());
+        let mut running = self.jobs.iter().filter(|j| j.task.is_some());
+        running.any(|j| j.url == url && j.quality == quality)
     }
 
     /// Takes in what the background work reported. Returns what to log.
-    fn update(&mut self, ctx: &egui::Context) -> Option<log::Entry> {
+    fn update(&mut self, ctx: &egui::Context) -> Vec<log::Entry> {
         while let Some(event) = self.lookup.as_ref().and_then(|t| t.events.try_recv().ok()) {
             match event {
                 Event::Qualities(qualities) => self.qualities = qualities,
@@ -257,71 +408,27 @@ impl Panel {
                 _ => {}
             }
         }
-        while let Some(event) = self
-            .download
-            .as_ref()
-            .and_then(|t| t.events.try_recv().ok())
-        {
-            match event {
-                Event::Title(title) => self.title = title,
-                Event::Progress {
-                    audio,
-                    fraction,
-                    bytes_per_sec,
-                } => {
-                    let what = if audio { "audio" } else { "video" };
-                    let speed = bytes_per_sec
-                        .map(|b| format!(" at {:.1} MB/s", b / 1e6))
-                        .unwrap_or_default();
-                    self.status = Status::Running {
-                        text: format!("Downloading {what}{speed}"),
-                        fraction: Some(fraction.unwrap_or(0.0)),
-                    };
-                }
-                Event::Processing => {
-                    self.status = Status::Running {
-                        text: "Finishing up…".into(),
-                        fraction: Some(1.0),
-                    }
-                }
-                Event::Pictures => {
-                    self.status = Status::Running {
-                        text: "Looking for pictures…".into(),
-                        fraction: None,
-                    }
-                }
-                Event::Saved(path) => self.saved.push(path),
-                Event::Qualities(_) | Event::Item(_) | Event::Listed(_) | Event::Preview(..) => {}
-                Event::Done(result) => {
-                    return self.finish(match result {
-                        Ok(()) => Status::Done,
-                        Err(e) => Status::Failed(e),
-                    });
-                }
-            }
-        }
-        None
+        self.jobs.iter_mut().filter_map(Job::update).collect()
     }
 
     /// Returns what to log, which happens here only when a download is cancelled.
     fn ui(&mut self, ui: &mut egui::Ui, folder: &mut PathBuf) -> Option<log::Entry> {
-        let mut entry = None;
-        let running = self.download.is_some();
-
         let mut entered = false;
         let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
         // From the right, so that the link field gets the width that the button leaves.
         let layout = egui::Layout::right_to_left(egui::Align::Center);
         ui.allocate_ui_with_layout(row, layout, |ui| {
+            let something = !self.url.is_empty() || self.jobs.iter().any(|j| j.task.is_none());
             if ui
-                .add_enabled(!running && !self.url.is_empty(), egui::Button::new("×"))
-                .on_hover_text("Clear the link")
+                .add_enabled(something, egui::Button::new("×"))
+                .on_hover_text("Clear the link and the finished downloads")
                 .clicked()
             {
-                self.clear(ui.ctx());
+                self.url.clear();
+                self.link_changed(ui.ctx());
+                self.jobs.retain(|j| j.task.is_some());
             }
-            let input = ui.add_enabled(
-                !running,
+            let input = ui.add(
                 egui::TextEdit::singleline(&mut self.url)
                     // Without this, all tabs would share one undo history.
                     .id_salt(self.name)
@@ -344,13 +451,11 @@ impl Panel {
         }
 
         if self.site == Site::YouTube && valid {
-            self.quality_ui(ui, running);
+            self.quality_ui(ui);
         }
 
         ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!running, egui::Button::new("Save to…"))
-                .clicked()
+            if ui.button("Save to…").clicked()
                 && let Some(chosen) = rfd::FileDialog::new().set_directory(&folder).pick_folder()
             {
                 *folder = chosen;
@@ -358,38 +463,56 @@ impl Panel {
             ui.add(egui::Label::new(folder.display().to_string()).truncate());
         });
 
-        if running {
-            if ui.button("Cancel").clicked() {
-                entry = self.finish(Status::Idle);
-            }
+        let (picked, all) = (self.picked(), self.choices.len());
+        // Until the lookup is done, it is unknown whether the wanted quality exists, and
+        // which items are left besides the ones that are not picked.
+        let unknown = if self.site == Site::YouTube {
+            self.lookup.is_some() && self.wanted.is_some()
         } else {
-            let (picked, all) = (self.picked(), self.choices.len());
-            // Until the lookup is done, it is unknown whether the wanted quality exists, and
-            // which items are left besides the ones that are not picked.
-            let unknown = if self.site == Site::YouTube {
-                self.lookup.is_some() && self.wanted.is_some()
+            self.listing && picked < all
+        };
+        let doubled = self.already_running();
+        let ready = valid && !unknown && !doubled && (picked > 0 || all == 0);
+        let mut clicked = false;
+        ui.horizontal(|ui| {
+            let text = if all > 1 && !(self.listing && picked == all) {
+                format!("Download {picked} of {all}")
             } else {
-                self.listing && picked < all
+                "Download".to_owned()
             };
-            let ready = valid && !unknown && (picked > 0 || all == 0);
-            let mut clicked = false;
-            ui.horizontal(|ui| {
-                let text = if all > 1 && !(self.listing && picked == all) {
-                    format!("Download {picked} of {all}")
-                } else {
-                    "Download".to_owned()
-                };
-                clicked = ui.add_enabled(ready, egui::Button::new(text)).clicked();
-                self.choice_buttons_ui(ui);
-            });
-            if ready && (clicked || entered) {
-                self.start(folder, ui.ctx());
+            clicked = ui.add_enabled(ready, egui::Button::new(text)).clicked();
+            if doubled {
+                ui.label("This is downloading already.");
             }
+            self.choice_buttons_ui(ui);
+        });
+        if ready && (clicked || entered) {
+            self.start(folder, ui.ctx());
         }
 
         ui.separator();
-        self.status_ui(ui);
-        self.choices_ui(ui, running);
+        let entry = self.jobs_ui(ui);
+        self.choices_ui(ui);
+        entry
+    }
+
+    /// Shows the downloads, newest first. Returns what to log.
+    fn jobs_ui(&mut self, ui: &mut egui::Ui) -> Option<log::Entry> {
+        let mut entry = None;
+        // Leave room for the previews of the next post.
+        let share = if self.choices.len() > 1 { 0.4 } else { 1.0 };
+        egui::ScrollArea::vertical()
+            .id_salt("jobs")
+            .auto_shrink([false, true])
+            .max_height(ui.available_height() * share)
+            .show(ui, |ui| {
+                for job in self.jobs.iter_mut().rev() {
+                    ui.group(|ui| {
+                        ui.set_width(ui.available_width());
+                        entry = entry.take().or(job.ui(ui));
+                    });
+                }
+            });
         entry
     }
 
@@ -418,7 +541,7 @@ impl Panel {
     }
 
     /// Shows what is in the post, if there is something to choose.
-    fn choices_ui(&mut self, ui: &mut egui::Ui, running: bool) {
+    fn choices_ui(&mut self, ui: &mut egui::Ui) {
         if self.choices.len() < 2 {
             return;
         }
@@ -430,9 +553,6 @@ impl Panel {
             .id_salt("choices")
             .auto_shrink(false);
         grid.show(ui, |ui| {
-            if running {
-                ui.disable();
-            }
             for (row, choices) in self.choices.chunks_mut(columns.max(1)).enumerate() {
                 ui.horizontal(|ui| {
                     for (column, choice) in choices.iter_mut().enumerate() {
@@ -468,7 +588,7 @@ impl Panel {
         });
     }
 
-    fn quality_ui(&mut self, ui: &mut egui::Ui, running: bool) {
+    fn quality_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label("Quality");
             if self.lookup.is_some() {
@@ -483,66 +603,20 @@ impl Panel {
             let best = format!("Best: {}", quality_name(self.qualities[0]));
             let mut choice = self.quality().map(|q| (q.lines(), q.fps));
             let before = choice;
-            ui.add_enabled_ui(!running, |ui| {
-                egui::ComboBox::from_id_salt("quality")
-                    .width(200.0)
-                    .selected_text(self.quality().map_or(best.clone(), quality_name))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut choice, None, best);
-                        for q in &self.qualities {
-                            let value = Some((q.lines(), q.fps));
-                            ui.selectable_value(&mut choice, value, quality_name(*q));
-                        }
-                    });
-            });
+            egui::ComboBox::from_id_salt("quality")
+                .width(200.0)
+                .selected_text(self.quality().map_or(best.clone(), quality_name))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut choice, None, best);
+                    for q in &self.qualities {
+                        let value = Some((q.lines(), q.fps));
+                        ui.selectable_value(&mut choice, value, quality_name(*q));
+                    }
+                });
             if choice != before {
                 self.wanted = choice;
             }
         });
-    }
-
-    fn status_ui(&self, ui: &mut egui::Ui) {
-        if !self.title.is_empty() && !matches!(self.status, Status::Idle) {
-            ui.add(egui::Label::new(egui::RichText::new(&self.title).strong()).truncate());
-        }
-        match &self.status {
-            Status::Idle => return,
-            Status::Running {
-                text,
-                fraction: Some(fraction),
-            } => {
-                ui.label(text);
-                ui.add(egui::ProgressBar::new(*fraction).show_percentage());
-                return;
-            }
-            Status::Running {
-                text,
-                fraction: None,
-            } => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(text);
-                    if !self.saved.is_empty() {
-                        ui.label(format!("Saved so far: {}.", describe(&self.saved)));
-                    }
-                });
-                return;
-            }
-            Status::Done | Status::Failed(_) => {}
-        }
-        if let Some(path) = self.saved.last() {
-            ui.horizontal(|ui| {
-                ui.label(format!("Saved {}.", describe(&self.saved)));
-                if ui.button("Show in folder").clicked() {
-                    show_in_folder(path);
-                }
-            });
-        }
-        if let Status::Failed(error) = &self.status {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            });
-        }
     }
 }
 
@@ -567,16 +641,13 @@ impl App {
                 name,
                 icon: load_icon(ctx, name, png),
                 url: String::new(),
-                title: String::new(),
-                saved: Vec::new(),
-                status: Status::Idle,
-                download: None,
                 lookup: None,
                 qualities: Vec::new(),
                 wanted: None,
                 choices: Vec::new(),
                 listing: false,
                 complete: false,
+                jobs: Vec::new(),
             }),
             open: Some(0),
             folder: Path::new(&home).join("Downloads"),
@@ -663,7 +734,7 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         for i in 0..self.panels.len() {
-            if let Some(entry) = self.panels[i].update(ctx) {
+            for entry in self.panels[i].update(ctx) {
                 self.record(entry);
             }
         }
@@ -690,12 +761,8 @@ impl eframe::App for App {
 
     /// Closing the window stops the downloads. What they saved until then still counts.
     fn on_exit(&mut self) {
-        for i in 0..self.panels.len() {
-            if self.panels[i].download.is_some()
-                && let Some(entry) = self.panels[i].finish(Status::Idle)
-            {
-                self.record(entry);
-            }
-        }
+        let jobs = self.panels.iter_mut().flat_map(|p| &mut p.jobs);
+        let entries: Vec<_> = jobs.filter_map(Job::stop).collect();
+        entries.into_iter().for_each(|entry| self.record(entry));
     }
 }

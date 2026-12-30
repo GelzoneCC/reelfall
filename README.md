@@ -24,14 +24,16 @@ It is made for 64-bit Windows 11. If it does not start on another PC, install Mi
 
 ### Save a post
 
-1. Open the tab of the site and paste the link to a post. **×** clears it again.
+1. Open the tab of the site and paste the link to a post. **×** clears it again, and removes finished downloads from the list.
 2. For YouTube, choose a **Quality**. The list shows what this video offers, and the best one is chosen already.
 3. When a post on another site holds several videos or pictures, they appear with previews. Untick what you do not want, or press **None** and tick what you want. A large Facebook post takes a while to list.
 4. To save somewhere other than your Downloads folder, press **Save to…**. The choice lasts until you close the app.
-5. Press **Download**, or Enter. You can use the other tabs in the meantime.
+5. Press **Download**, or Enter. The link field is empty again, so you can start the next one right away, in this tab or another. Each download shows its own progress.
 6. When it is done, **Show in folder** opens the folder with the file selected.
 
-**Cancel** stops a download. It leaves a file ending in `.part`, which you can delete.
+**Cancel** stops a download, and **Try again** restarts it. A cancelled download can leave an unfinished file: one ending in `.part`, or an empty picture. You can delete it.
+
+Several downloads share your internet connection, so each one gets slower. A few at a time is a good number.
 
 The **Log** tab lists everything you have saved, newest first. It is kept in `%APPDATA%\vid-downloader\log.jsonl`; delete that file to empty it.
 
