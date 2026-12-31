@@ -112,7 +112,7 @@ The tests with real downloads need the four tools and use public posts. If one f
 | `src/login.rs` | Keeps the Instagram login for stories |
 | `src/main.rs` | The window |
 | `build.rs` | Makes the icon of the `.exe` from `ref/app.png` |
-| `ref/` | The icons. They are built into the app, so keep their names. |
+| `ref/` | The icons. The PNGs are built into the app, so keep their names. They are copies of the SVGs, and `app.svg` combines `video.svg` and `download-cloud.svg`. |
 | `.ai/` | Project records: spec, decisions, and a record of each piece of work |
 
 ### Before you change something
@@ -121,8 +121,7 @@ Read the [spec](.ai/specs/downloader.md) first. [AGENTS.md](AGENTS.md) says whic
 
 ### Licences
 
-The code is under the [MIT licence](LICENSE). The icons in `ref/` are not: they keep the terms of the sites they come from.
+The code is under the [MIT licence](LICENSE). The other parts have licences of their own:
 
-- **App icon:** designed by [Magnific](https://www.magnific.com/icons)
-- **YouTube, Instagram, Twitter, Facebook and Twitch icons:** from [Flaticon](https://www.flaticon.com/), for editorial use only. That rules out commercial and promotional use, and an app is not among the uses it allows, so replace these icons before you share or publish the app. The logos are trademarks of their owners, and this app has no connection to them.
+- **Icons in `ref/`:** from [Feather](https://feathericons.com/), under the MIT licence; the app icon combines two of them. Keep [the licence text](ref/feather-LICENSE.txt) with every copy of the project or the app. It covers the drawings only: the logos of the sites are trademarks of their owners, and this app has no connection to them.
 - Rust libraries from crates.io, listed in `Cargo.lock`

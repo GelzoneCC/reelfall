@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 34 34">
+  <!-- Feather's "video", with "download-cloud" on its screen. See feather-LICENSE.txt. -->
+  <rect width="34" height="34" rx="7" fill="#00668f"/>
+  <g transform="translate(3.2 3.2) scale(1.15)" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <polygon points="23 7 16 12 23 17 23 7" fill="#fff"/>
+    <rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>
+    <g transform="translate(3.2 6.4) scale(0.44)" stroke-width="3">
+      <polyline points="8 17 12 21 16 17"/>
+      <line x1="12" y1="12" x2="12" y2="21"/>
+      <path d="M20.88 18.09A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.29"/>
+    </g>
+  </g>
+</svg>
