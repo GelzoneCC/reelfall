@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 pub fn default_path() -> PathBuf {
     let app_data = std::env::var_os("APPDATA").unwrap_or_default();
     Path::new(&app_data)
-        .join("vid-downloader")
+        .join("reelfall")
         .join("instagram-cookies.txt")
 }
 

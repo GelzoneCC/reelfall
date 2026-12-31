@@ -16,9 +16,7 @@ pub struct Entry {
 
 pub fn default_path() -> PathBuf {
     let app_data = std::env::var_os("APPDATA").unwrap_or_default();
-    Path::new(&app_data)
-        .join("vid-downloader")
-        .join("log.jsonl")
+    Path::new(&app_data).join("reelfall").join("log.jsonl")
 }
 
 /// Oldest first. A missing file is an empty log, and a damaged line is left out.

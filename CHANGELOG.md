@@ -1,6 +1,6 @@
 # Changelog
 
-What changed for the person who uses Video Downloader, newest version first. The layout follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+What changed for the person who uses Reelfall, newest version first. The layout follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
