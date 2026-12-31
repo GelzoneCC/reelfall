@@ -1,6 +1,6 @@
 # Video Downloader
 
-A Windows app that saves the videos and pictures from a YouTube, Instagram, X or Facebook post. Paste the link and press Download. Public posts need no login.
+A Windows app that saves the videos and pictures from a YouTube, Instagram, X or Facebook post. Paste the link and press Download. Public posts need no login; Instagram stories do.
 
 - [For users](#for-users): setting up, saving a post, and what to do when it fails
 - [For developers](#for-developers): building, testing, and how the code is laid out
@@ -16,11 +16,27 @@ winget install yt-dlp.yt-dlp
 winget install mikf.gallery-dl
 ```
 
-gallery-dl is only for pictures from X and Facebook. Everything else works without it.
+gallery-dl is only for pictures from X and Facebook, and for Instagram stories. Everything else works without it.
 
 Then double-click `vid-downloader.exe`. The app itself needs no installation.
 
 It is made for 64-bit Windows 11. If it does not start on another PC, install Microsoft's [Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+
+### Set up Instagram stories
+
+Instagram shows stories only to people who are logged in, so the app needs your login. Chrome does not let other programs read it, but you can copy it yourself:
+
+1. In Chrome, open [instagram.com](https://www.instagram.com/) and log in.
+2. Press F12 and choose **Application** at the top. It may be behind **»**.
+3. On the left, open **Cookies** and click **https://www.instagram.com**.
+4. Double-click the value next to **sessionid** and copy it.
+5. In the app, open the Instagram tab, paste it into **Login for stories**, and press **Save**.
+
+**Keep this value to yourself.** Whoever has it can use your account without your password. The app sends it only to Instagram, and only for stories. It keeps the value in `%APPDATA%\vid-downloader\instagram-cookies.txt` until you press **Remove**.
+
+The login ends when you log out of Instagram in Chrome. Then log in again and paste the new value. If anyone else ever gets the value, log out in Chrome to make it useless.
+
+Instagram may flag an account that it takes for a robot, so save a few stories at a time. You can use a second account instead, but you then get only the stories which that account may see.
 
 ### Save a post
 
@@ -42,11 +58,13 @@ The **Log** tab lists everything you have saved, newest first. It is kept in `%A
 | Site | Works | Saves | Does not work |
 |---|---|---|---|
 | YouTube | Videos, Shorts and live links | Video | Channels and playlists |
-| Instagram | Posts and reels | Videos and pictures | Profiles and stories |
+| Instagram | Posts, reels, stories and highlights | Videos and pictures | Profiles |
 | X | Posts, also with old `twitter.com` links | Videos and pictures | Profiles |
 | Facebook | Posts, reels, videos, photos and share links | Videos and pictures | Profiles, albums and stories |
 
 Facebook gives some pictures only in a smaller size to visitors without a login. Private posts and copy-protected videos do not work on any site.
+
+A link to a story, such as `instagram.com/stories/name/123…`, saves that one story. Remove the number at the end to see all current stories of that person and choose. Reading stories takes a while, because the app pauses between its requests to Instagram.
 
 ### When it fails
 
@@ -54,6 +72,9 @@ Facebook gives some pictures only in a smaller size to visitors without a login.
 |---|---|
 | "yt-dlp was not found" or "gallery-dl was not found" | Install the tools as above, then start the app again. If you start it from a terminal, open a new terminal first. |
 | "The site wants a login" | The post may be private or age-restricted, or the site may be limiting visitors without a login. For a public post, try again later. |
+| "Instagram did not show this story" | [Set up Instagram stories](#set-up-instagram-stories). If you did, your login may have expired: paste a new one. |
+| "Instagram shows stories only to people who are logged in" | [Set up Instagram stories](#set-up-instagram-stories). |
+| "There is no story here now" | The story is over. Stories disappear after 24 hours, unless they are in a highlight. |
 | Another error, on a link that should work | The site may have changed. Run `winget upgrade yt-dlp.yt-dlp` and `winget upgrade mikf.gallery-dl`, and try again. |
 
 ### Good to know
@@ -62,7 +83,7 @@ Copyright applies to what you save, and the sites' own terms restrict downloadin
 
 ## For developers
 
-The app is written in Rust with [eframe](https://github.com/emilk/egui). It runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [gallery-dl](https://github.com/mikf/gallery-dl) in the background and reads their output, so it does not read any site itself ([DOWNLOADER-001](.ai/decisions/DOWNLOADER-001-run-yt-dlp-as-a-child-process.md), [DOWNLOADER-003](.ai/decisions/DOWNLOADER-003-save-pictures-with-gallery-dl.md)).
+The app is written in Rust with [eframe](https://github.com/emilk/egui). It runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [gallery-dl](https://github.com/mikf/gallery-dl) in the background and reads their output, so it does not read any site itself ([DOWNLOADER-001](.ai/decisions/DOWNLOADER-001-run-yt-dlp-as-a-child-process.md), [DOWNLOADER-003](.ai/decisions/DOWNLOADER-003-save-pictures-with-gallery-dl.md), [DOWNLOADER-004](.ai/decisions/DOWNLOADER-004-read-stories-with-a-pasted-login.md)).
 
 ### Build
 
@@ -78,7 +99,7 @@ You need Windows 11, [Rust](https://rustup.rs) 1.96 or newer, and the [Microsoft
 
 The finished app is `target\release\vid-downloader.exe`.
 
-The tests with real downloads need the four tools and use public posts. If one fails, first check that its post still exists. The window has no automated tests, so try a change there by hand.
+The tests with real downloads need the four tools and use public posts. If one fails, first check that its post still exists. Stories have no such test, because they need an account. The window has no automated tests, so try a change there by hand.
 
 ### Layout
 
@@ -86,6 +107,7 @@ The tests with real downloads need the four tools and use public posts. If one f
 |---|---|
 | `src/download.rs` | Checks links, runs the tools and reads their output. Most tests are here too. |
 | `src/log.rs` | Keeps the list of finished downloads |
+| `src/login.rs` | Keeps the Instagram login for stories |
 | `src/main.rs` | The window |
 | `build.rs` | Makes the icon of the `.exe` from `ref/app.png` |
 | `ref/` | The icons. They are built into the app, so keep their names. |

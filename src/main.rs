@@ -2,6 +2,7 @@
 
 mod download;
 mod log;
+mod login;
 
 use download::{Event, Item, Quality, Site, Task, may_hold_several, site_of};
 use eframe::egui;
@@ -300,6 +301,9 @@ struct Panel {
     complete: bool,
     /// Oldest first.
     jobs: Vec<Job>,
+    /// What the user pastes to log in, until it is saved.
+    login: String,
+    login_error: String,
 }
 
 impl Panel {
@@ -463,6 +467,10 @@ impl Panel {
             ui.add(egui::Label::new(folder.display().to_string()).truncate());
         });
 
+        if self.site == Site::Instagram {
+            self.login_ui(ui);
+        }
+
         let (picked, all) = (self.picked(), self.choices.len());
         // Until the lookup is done, it is unknown whether the wanted quality exists, and
         // which items are left besides the ones that are not picked.
@@ -496,7 +504,60 @@ impl Panel {
         entry
     }
 
-    /// Shows the downloads, newest first. Returns what to log.
+    fn login_ui(&mut self, ui: &mut egui::Ui) {
+        let path = login::default_path();
+        let saved = path.exists();
+        ui.horizontal(|ui| {
+            ui.label("Login for stories");
+            let hint = if saved {
+                "Saved. Paste a new sessionid to replace it"
+            } else {
+                "Paste your sessionid from Chrome"
+            };
+            ui.add(
+                egui::TextEdit::singleline(&mut self.login)
+                    .id_salt("login")
+                    .password(true)
+                    .hint_text(hint)
+                    .desired_width(280.0),
+            );
+            let entered = !self.login.trim().is_empty();
+            if ui.add_enabled(entered, egui::Button::new("Save")).clicked() {
+                self.save_login(&path, ui.ctx());
+            }
+            if saved && ui.button("Remove").clicked() {
+                self.login_error = std::fs::remove_file(&path)
+                    .err()
+                    .map_or(String::new(), |e| {
+                        format!("Could not remove the login: {e}")
+                    });
+            }
+        });
+        if !self.login_error.is_empty() {
+            ui.colored_label(ui.visuals().error_fg_color, &self.login_error);
+        }
+    }
+
+    fn save_login(&mut self, path: &Path, ctx: &egui::Context) {
+        let Some(id) = login::session_id(&self.login) else {
+            self.login_error = "This is not a sessionid. It starts with a number, followed by \
+                                \"%3A\" and more."
+                .into();
+            return;
+        };
+        if let Err(e) = login::save(path, id) {
+            self.login_error = format!("Could not save the login: {e}");
+            return;
+        }
+        self.login.clear();
+        self.login_error.clear();
+        // The stories behind the link may be visible now.
+        if self.choices.is_empty() {
+            self.link_changed(ctx);
+        }
+    }
+
+    /// Shows the downloads, newest first. Returns what to log.    /// Shows the downloads, newest first. Returns what to log.
     fn jobs_ui(&mut self, ui: &mut egui::Ui) -> Option<log::Entry> {
         let mut entry = None;
         // Leave room for the previews of the next post.
@@ -536,7 +597,7 @@ impl Panel {
             && site_of(self.url.trim()) == Some(self.site)
             && may_hold_several(self.url.trim())
         {
-            ui.label("Could not look into this post. You get everything in it.");
+            ui.label("Could not look into this post. Download tries to save everything in it.");
         }
     }
 
@@ -648,6 +709,8 @@ impl App {
                 listing: false,
                 complete: false,
                 jobs: Vec::new(),
+                login: String::new(),
+                login_error: String::new(),
             }),
             open: Some(0),
             folder: Path::new(&home).join("Downloads"),

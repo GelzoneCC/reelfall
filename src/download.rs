@@ -1,5 +1,6 @@
 //! Runs yt-dlp and gallery-dl as child processes and turns their output into [`Event`]s.
 
+use crate::login;
 use serde::Deserialize;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
@@ -30,6 +31,10 @@ enum Holds {
     Video,
     Pictures,
     Either,
+    /// One Instagram story. Like all stories, it needs a login.
+    Story,
+    /// All current stories of someone, or a highlight, which is a collection of old ones.
+    Stories,
     /// A short link, which has to be followed to find the post.
     Unknown,
 }
@@ -99,7 +104,8 @@ pub fn site_of(url: &str) -> Option<Site> {
 
 /// Whether there can be several items to choose from behind this link.
 pub fn may_hold_several(url: &str) -> bool {
-    post_of(url).is_some_and(|(_, holds)| matches!(holds, Holds::Either | Holds::Unknown))
+    post_of(url)
+        .is_some_and(|(_, holds)| matches!(holds, Holds::Either | Holds::Stories | Holds::Unknown))
 }
 
 fn post_of(url: &str) -> Option<(Site, Holds)> {
@@ -112,6 +118,7 @@ fn post_of(url: &str) -> Option<(Site, Holds)> {
     let host = host.to_ascii_lowercase();
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let has_post = |kinds: &[&str]| segments.windows(2).any(|w| kinds.contains(&w[0]));
+    let is_number = |s: &str| s.chars().all(|c| c.is_ascii_digit());
     let has_param = |name: &str| {
         query
             .split('&')
@@ -126,6 +133,24 @@ fn post_of(url: &str) -> Option<(Site, Holds)> {
             Some((Site::YouTube, Holds::Video))
         }
         "instagram.com" | "www.instagram.com" => {
+            match segments[..] {
+                // "me" stands for the stories of everyone that the user follows.
+                ["stories", "highlights" | "me"] => return None,
+                ["stories", "highlights", id] if is_number(id) => {
+                    return Some((Site::Instagram, Holds::Stories));
+                }
+                ["stories", _] => return Some((Site::Instagram, Holds::Stories)),
+                ["stories", _, id] if is_number(id) => {
+                    return Some((Site::Instagram, Holds::Story));
+                }
+                ["stories", ..] => return None,
+                // The Share button makes this link to a highlight. The code is "highlight:"
+                // and its number in Base64.
+                ["s", code] if code.starts_with("aGlnaGxpZ2h0") => {
+                    return Some((Site::Instagram, Holds::Stories));
+                }
+                _ => {}
+            }
             if has_post(&["reel", "reels", "tv"]) {
                 Some((Site::Instagram, Holds::Video))
             } else if has_post(&["p"]) {
@@ -275,6 +300,9 @@ impl Worker {
         items: Option<&[Item]>,
     ) -> Result<(), String> {
         let (url, site, holds) = self.find_post(url)?;
+        if matches!(holds, Holds::Story | Holds::Stories) {
+            return self.download_stories(&url, folder, items);
+        }
         let ids = |video| {
             items.map(|items| {
                 let of_kind = items.iter().filter(|item| item.video == video);
@@ -308,12 +336,30 @@ impl Worker {
         }
     }
 
+    fn download_stories(
+        &self,
+        url: &str,
+        folder: &Path,
+        items: Option<&[Item]>,
+    ) -> Result<(), String> {
+        require_login()?;
+        let ids = items.map(|items| items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>());
+        let result = self.save(&mut stories(url, folder, ids.as_deref()));
+        if self.saved.load(Ordering::Relaxed) > 0 {
+            return result;
+        }
+        Err(explain_story(&result.err().unwrap_or_default()))
+    }
+
     fn list(&self, url: &str) -> Result<(), String> {
         let (url, site, holds) = self.find_post(url)?;
-        if holds != Holds::Either {
+        if !matches!(holds, Holds::Either | Holds::Stories) {
             // There is only one item, so there is nothing to choose.
             self.send(Event::Listed(true));
             return Ok(());
+        }
+        if holds == Holds::Stories {
+            require_login()?;
         }
         let (queue, waiting) = mpsc::channel::<Item>();
         let waiting = Mutex::new(waiting);
@@ -329,7 +375,12 @@ impl Worker {
                     }
                 });
             }
-            let listers: Vec<_> = list_commands(site, &url)
+            let commands = if holds == Holds::Stories {
+                vec![list_stories(&url)]
+            } else {
+                list_commands(site, &url)
+            };
+            let listers: Vec<_> = commands
                 .into_iter()
                 .map(|mut command| {
                     let queue = queue.clone();
@@ -590,6 +641,63 @@ fn gallery_dl() -> Command {
     command
 }
 
+/// Saves the pictures and videos of Instagram stories.
+fn stories(url: &str, folder: &Path, ids: Option<&[&str]>) -> Command {
+    let mut command = gallery_dl_stories();
+    if let Some(ids) = ids {
+        let filter = format!("shortcode in ('{}',)", ids.join("','"));
+        command.args(["--filter", &filter]);
+    }
+    command
+        .arg("--no-mtime")
+        .arg("--directory")
+        .arg(folder)
+        .args(["--filename", "{username} [{shortcode}].{extension}"])
+        .args(["--Print", "prepare:TITLE|{type!c} by {username}"])
+        .args(["--Print", "after:FILE|{_path}"])
+        .args(["--Print", "skip:FILE|{_path}"])
+        .arg(url);
+    command
+}
+
+/// Lists the items of Instagram stories, for [`parse_item`].
+fn list_stories(url: &str) -> Command {
+    let mut command = gallery_dl_stories();
+    command
+        .args(["--print", "STORY|{extension}|{shortcode}|{display_url}"])
+        .arg(url);
+    command
+}
+
+/// Instagram shows stories only to people who are logged in.
+fn gallery_dl_stories() -> Command {
+    let mut command = gallery_dl();
+    command
+        .args(["--option", "videos=true"])
+        .arg("--cookies")
+        .arg(login::default_path())
+        // Otherwise every run writes to that file, also two at the same time.
+        .args(["--option", "cookies-update=false"]);
+    command
+}
+
+fn require_login() -> Result<(), String> {
+    if login::default_path().exists() {
+        return Ok(());
+    }
+    Err(format!(
+        "Instagram shows stories only to people who are logged in.\n{HOW_TO_LOG_IN}"
+    ))
+}
+
+const HOW_TO_LOG_IN: &str = "\
+    1. In Chrome, open instagram.com and log in.\n\
+    2. Press F12 and choose \"Application\" at the top. It may be behind \"»\".\n\
+    3. On the left, open \"Cookies\" and click \"https://www.instagram.com\".\n\
+    4. Double-click the value next to \"sessionid\" and copy it.\n\
+    5. Paste it into \"Login for stories\" above and press Save.\n\
+    Keep this value to yourself: it opens your account like a password.";
+
 /// gallery-dl knows one kind of Facebook link only by its other name.
 fn gallery_dl_url(url: &str) -> String {
     url.replace("/story.php?", "/permalink.php?")
@@ -703,6 +811,15 @@ fn parse_item(line: &str) -> Option<Item> {
                 preview_url: url.to_owned(),
             }
         }
+        "STORY" => {
+            let (extension, rest) = rest.split_once('|')?;
+            let (id, url) = rest.split_once('|')?;
+            Item {
+                id: id.to_owned(),
+                video: extension == "mp4",
+                preview_url: url.to_owned(),
+            }
+        }
         _ => return None,
     };
     // Ids come from the site and end up in filter expressions, so accept only harmless ones.
@@ -742,6 +859,31 @@ fn found_nothing(error: &str) -> bool {
     ["no video found", "404: not found", "404 not found"]
         .iter()
         .any(|w| error.contains(w))
+}
+
+/// An empty error means that nothing was found. Without a login, Instagram says different
+/// things, also that the user does not exist.
+fn explain_story(error: &str) -> String {
+    let lower = error.to_lowercase();
+    if error.is_empty() || lower.contains("requested story could not be found") {
+        return "There is no story here now. Stories disappear after 24 hours.".into();
+    }
+    let signs = [
+        "not be found",
+        "unauthorized",
+        "401",
+        "403",
+        "redirect",
+        "login",
+        "cookies",
+    ];
+    if !signs.iter().any(|w| lower.contains(w)) {
+        return error.to_owned();
+    }
+    format!(
+        "Instagram did not show this story. Your login may have expired, or your account may not \
+         see this story. To renew the login:\n{HOW_TO_LOG_IN}\n\n{error}"
+    )
 }
 
 fn explain(error: &str) -> String {
@@ -797,6 +939,26 @@ mod tests {
                 "https://www.instagram.com/someone/p/BQ0eAlwhDrw/?img_index=1",
                 Site::Instagram,
                 Holds::Either,
+            ),
+            (
+                "https://www.instagram.com/stories/some.one/",
+                Site::Instagram,
+                Holds::Stories,
+            ),
+            (
+                "https://www.instagram.com/stories/some.one/3570766765028588805/?igsh=a",
+                Site::Instagram,
+                Holds::Story,
+            ),
+            (
+                "https://www.instagram.com/stories/highlights/18090946048123978/",
+                Site::Instagram,
+                Holds::Stories,
+            ),
+            (
+                "https://www.instagram.com/s/aGlnaGxpZ2h0OjE4MDkw?story_media_id=21_4&igsh=a",
+                Site::Instagram,
+                Holds::Stories,
             ),
             (
                 "https://x.com/oshtru/status/1577855540407197696",
@@ -880,6 +1042,12 @@ mod tests {
             "https://www.youtube.com/watch?list=PL1",
             "https://www.instagram.com/someone/",
             "https://www.instagram.com/reel/",
+            "https://www.instagram.com/stories/",
+            "https://www.instagram.com/stories/me/",
+            "https://www.instagram.com/stories/highlights/",
+            "https://www.instagram.com/stories/someone/abc/",
+            "https://www.instagram.com/someone/highlights/",
+            "https://www.instagram.com/s/abc",
             "https://x.com/someone",
             "https://www.facebook.com/someone",
             "https://www.facebook.com/someone/photos/",
@@ -1003,6 +1171,14 @@ mod tests {
             parse_item("PICTURE|2|https://p/m?a|b"),
             item("2", false, "https://p/m?a|b")
         );
+        assert_eq!(
+            parse_item("STORY|mp4|B5-v_|https://p/a|b"),
+            item("B5-v_", true, "https://p/a|b")
+        );
+        assert_eq!(
+            parse_item("STORY|jpg|c|https://p"),
+            item("c", false, "https://p")
+        );
         assert_eq!(parse_item("PICTURE|') or exit('|https://p"), None);
         assert_eq!(parse_item("[info] something"), None);
     }
@@ -1014,19 +1190,49 @@ mod tests {
             only(false, Some(&["a-1", "b"]))[2],
             "!format_id & id ~= '^(a-1|b)$'"
         );
-        let filter = |site, ids| {
-            let command = pictures(site, "https://e", Path::new("f"), Some(ids));
+        let filter = |command: Command| {
             let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
             args[args.iter().position(|a| *a == "--filter").unwrap() + 1].to_owned()
         };
-        assert_eq!(filter(Site::X, &["2", "4"]), "num in (2,4,)");
-        assert_eq!(filter(Site::Facebook, &["12", "34"]), "id in ('12','34',)");
+        let (url, folder) = ("https://e", Path::new("f"));
+        assert_eq!(
+            filter(pictures(Site::X, url, folder, Some(&["2", "4"]))),
+            "num in (2,4,)"
+        );
+        assert_eq!(
+            filter(pictures(Site::Facebook, url, folder, Some(&["12", "34"]))),
+            "id in ('12','34',)"
+        );
+        assert_eq!(
+            filter(stories(url, folder, Some(&["a-1", "b"]))),
+            "shortcode in ('a-1','b',)"
+        );
+    }
+
+    #[test]
+    fn uses_the_login_only_for_stories() {
+        let logs_in = |c: &Command| c.get_args().any(|a| a == "--cookies");
+        let (url, folder) = ("https://e", Path::new("f"));
+        assert!(logs_in(&stories(url, folder, None)));
+        assert!(logs_in(&list_stories(url)));
+        assert!(!logs_in(&videos(url, folder, None, true, None)));
+        for site in [Site::Instagram, Site::X, Site::Facebook] {
+            assert!(!logs_in(&pictures(site, url, folder, None)));
+            assert!(!list_commands(site, url).iter().any(logs_in));
+        }
     }
 
     #[test]
     fn explains_login_errors() {
         assert!(explain("ERROR: [Instagram] x: login required").starts_with("The site wants"));
         assert_eq!(explain("ERROR: [X] No video found"), "[X] No video found");
+        let missing = "[instagram][error] NotFoundError: Requested user could not be found";
+        assert!(explain_story(missing).contains("renew the login"));
+        let over = "[instagram][error] NotFoundError: Requested story could not be found";
+        assert!(explain_story(over).starts_with("There is no story"));
+        assert!(explain_story("").starts_with("There is no story"));
+        let program = not_installed("gallery-dl", "mikf.gallery-dl");
+        assert_eq!(explain_story(&program), program);
     }
 
     fn temp_folder(name: &str) -> PathBuf {
