@@ -2,7 +2,7 @@
 
 ## Project knowledge
 
-Shared AI project knowledge lives under `.ai/` and is version-controlled with the repository.
+AI project knowledge lives under `.ai/`. It is private: git ignores the folder, and it must never be committed or pushed.
 
 At the start of meaningful work:
 

@@ -85,7 +85,7 @@ Copyright applies to what you save, and the sites' own terms restrict downloadin
 
 ## For developers
 
-The app is written in Rust with [eframe](https://github.com/emilk/egui). It runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [gallery-dl](https://github.com/mikf/gallery-dl) in the background and reads their output, so it does not read any site itself ([DOWNLOADER-001](.ai/decisions/DOWNLOADER-001-run-yt-dlp-as-a-child-process.md), [DOWNLOADER-003](.ai/decisions/DOWNLOADER-003-save-pictures-with-gallery-dl.md), [DOWNLOADER-004](.ai/decisions/DOWNLOADER-004-read-stories-with-a-pasted-login.md)).
+The app is written in Rust with [eframe](https://github.com/emilk/egui). It runs [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [gallery-dl](https://github.com/mikf/gallery-dl) in the background and reads their output, so it does not read any site itself.
 
 ### Build
 
@@ -113,11 +113,10 @@ The tests with real downloads need the four tools and use public posts. If one f
 | `src/main.rs` | The window |
 | `build.rs` | Makes the icon of the `.exe` from `ref/app.png` |
 | `ref/` | The icons. The PNGs are built into the app, so keep their names. They are copies of the SVGs, and `app.svg` combines `video.svg` and `download-cloud.svg`. |
-| `.ai/` | Project records: spec, decisions, and a record of each piece of work |
 
 ### Before you change something
 
-Read the [spec](.ai/specs/downloader.md) first. [AGENTS.md](AGENTS.md) says which records to update afterwards, and the [changelog](CHANGELOG.md) tells users what changed.
+Add changes a user would notice to the [changelog](CHANGELOG.md).
 
 ### Licences
 
