@@ -4,6 +4,8 @@ What changed for the person who uses Reelfall, newest version first. The layout 
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-31
+
 ### Added
 
 - Paste a link to a YouTube, Instagram, X or Facebook post and save its videos as MP4. No login is needed for public posts.

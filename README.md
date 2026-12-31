@@ -18,7 +18,7 @@ winget install mikf.gallery-dl
 
 gallery-dl is only for pictures from X and Facebook, and for Instagram stories. Everything else works without it.
 
-Then double-click `reelfall.exe`. The app itself needs no installation.
+Then download the zip from the [releases](https://github.com/GelzoneCC/reelfall/releases), unpack it, and double-click `reelfall.exe`. Windows may warn you, because the app is not signed: choose **More info**, then **Run anyway**. The app itself needs no installation.
 
 It is made for 64-bit Windows 11. If it does not start on another PC, install Microsoft's [Visual C++ Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 

@@ -12,6 +12,10 @@ rfd = "0.18.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 
+# Keeps the folders of the PC that builds it, and so the user name, out of the program.
+[profile.release]
+trim-paths = "all"
+
 [build-dependencies]
 image = { version = "0.25.10", default-features = false, features = ["png", "ico"] }
 winresource = "0.1.34"
