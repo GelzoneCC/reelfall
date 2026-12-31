@@ -1,6 +1,6 @@
 # Video Downloader
 
-A Windows app that saves the videos and pictures from a YouTube, Instagram, X or Facebook post. Paste the link and press Download. Public posts need no login; Instagram stories do.
+A Windows app that saves the videos and pictures from a YouTube, Instagram, X or Facebook post, and Twitch clips. Paste the link and press Download. Public posts need no login; Instagram stories do.
 
 - [For users](#for-users): setting up, saving a post, and what to do when it fails
 - [For developers](#for-developers): building, testing, and how the code is laid out
@@ -61,6 +61,7 @@ The **Log** tab lists everything you have saved, newest first. It is kept in `%A
 | Instagram | Posts, reels, stories and highlights | Videos and pictures | Profiles |
 | X | Posts, also with old `twitter.com` links | Videos and pictures | Profiles |
 | Facebook | Posts, reels, videos, photos and share links | Videos and pictures | Profiles, albums and stories |
+| Twitch | Clips | Video | Channels, live streams and full recordings |
 
 Facebook gives some pictures only in a smaller size to visitors without a login. Private posts and copy-protected videos do not work on any site.
 
@@ -75,6 +76,7 @@ A link to a story, such as `instagram.com/stories/name/123…`, saves that one s
 | "Instagram did not show this story" | [Set up Instagram stories](#set-up-instagram-stories). If you did, your login may have expired: paste a new one. |
 | "Instagram shows stories only to people who are logged in" | [Set up Instagram stories](#set-up-instagram-stories). |
 | "There is no story here now" | The story is over. Stories disappear after 24 hours, unless they are in a highlight. |
+| A saved Twitch clip has sound but no picture, or does not open | Twitch offers some clips only in the HEVC format. Install Microsoft's HEVC Video Extensions from the Microsoft Store, or use a player that has HEVC built in, such as [VLC](https://www.videolan.org/vlc/). |
 | Another error, on a link that should work | The site may have changed. Run `winget upgrade yt-dlp.yt-dlp` and `winget upgrade mikf.gallery-dl`, and try again. |
 
 ### Good to know
@@ -122,5 +124,5 @@ Read the [spec](.ai/specs/downloader.md) first. [AGENTS.md](AGENTS.md) says whic
 The code is under the [MIT licence](LICENSE). The icons in `ref/` are not: they keep the terms of the sites they come from.
 
 - **App icon:** designed by [Magnific](https://www.magnific.com/icons)
-- **YouTube, Instagram, Twitter and Facebook icons:** from [Flaticon](https://www.flaticon.com/). The logos are trademarks of their owners, and this app has no connection to them.
+- **YouTube, Instagram, Twitter, Facebook and Twitch icons:** from [Flaticon](https://www.flaticon.com/), for editorial use only. That rules out commercial and promotional use, and an app is not among the uses it allows, so replace these icons before you share or publish the app. The logos are trademarks of their owners, and this app has no connection to them.
 - Rust libraries from crates.io, listed in `Cargo.lock`

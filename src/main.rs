@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-const SITES: [(Site, &str, &[u8]); 4] = [
+const SITES: [(Site, &str, &[u8]); 5] = [
     (
         Site::YouTube,
         "YouTube",
@@ -28,6 +28,7 @@ const SITES: [(Site, &str, &[u8]); 4] = [
         "Facebook",
         include_bytes!("../ref/facebook.png"),
     ),
+    (Site::Twitch, "Twitch", include_bytes!("../ref/twitch.png")),
 ];
 
 /// The width and height of an item in the list of a post's items.
@@ -40,7 +41,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_icon(icon)
             .with_inner_size([660.0, 600.0])
-            .with_min_inner_size([540.0, 360.0]),
+            .with_min_inner_size([580.0, 360.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -450,6 +451,9 @@ impl Panel {
         if !valid && !self.url.trim().is_empty() {
             ui.label(match SITES.iter().find(|(s, ..)| Some(*s) == site) {
                 Some((_, other, _)) => format!("This link is from {other}. Use the {other} tab."),
+                None if self.site == Site::Twitch => {
+                    "That isn't a link to a single Twitch clip.".to_owned()
+                }
                 None => format!("That isn't a link to a single {} post.", self.name),
             });
         }
@@ -557,7 +561,7 @@ impl Panel {
         }
     }
 
-    /// Shows the downloads, newest first. Returns what to log.    /// Shows the downloads, newest first. Returns what to log.
+    /// Shows the downloads, newest first. Returns what to log.
     fn jobs_ui(&mut self, ui: &mut egui::Ui) -> Option<log::Entry> {
         let mut entry = None;
         // Leave room for the previews of the next post.
@@ -682,7 +686,7 @@ impl Panel {
 }
 
 struct App {
-    panels: [Panel; 4],
+    panels: [Panel; 5],
     /// The open tab: a panel, or the log when `None`.
     open: Option<usize>,
     folder: PathBuf,

@@ -8,6 +8,7 @@ What changed for the person who uses Video Downloader, newest version first. The
 
 - Paste a link to a YouTube, Instagram, X or Facebook post and save its videos as MP4. No login is needed for public posts.
 - Pictures in Instagram, X and Facebook posts are saved too. For X and Facebook, this needs one more free tool: `winget install mikf.gallery-dl`.
+- Twitch clips, in a tab of their own.
 - Instagram stories and highlights, pictures and videos. This needs gallery-dl, and your login: the app shows how to copy it from Chrome.
 - Each site has its own tab. In every tab, you can start the next download while others are still running.
 - For YouTube, choose from the resolutions and frame rates the video offers, such as 1080p at 60 fps. Without a choice, you get the best.

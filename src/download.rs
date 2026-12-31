@@ -23,6 +23,7 @@ pub enum Site {
     Instagram,
     X,
     Facebook,
+    Twitch,
 }
 
 /// What a post can hold, judged by its link alone.
@@ -178,6 +179,12 @@ fn post_of(url: &str) -> Option<(Site, Holds)> {
                 _ => return None,
             };
             Some((Site::Facebook, holds))
+        }
+        "twitch.tv" | "www.twitch.tv" | "m.twitch.tv" if has_post(&["clip"]) => {
+            Some((Site::Twitch, Holds::Video))
+        }
+        "clips.twitch.tv" if matches!(segments[..], [id] if id != "embed") => {
+            Some((Site::Twitch, Holds::Video))
         }
         _ => None,
     }
@@ -1026,6 +1033,21 @@ mod tests {
                 Holds::Unknown,
             ),
             ("https://fb.watch/abc123/", Site::Facebook, Holds::Unknown),
+            (
+                "https://www.twitch.tv/someone/clip/SomeNiceClip-a_B1?tt_medium=clips_api",
+                Site::Twitch,
+                Holds::Video,
+            ),
+            (
+                "https://m.twitch.tv/clip/SomeNiceClip",
+                Site::Twitch,
+                Holds::Video,
+            ),
+            (
+                "https://clips.twitch.tv/SomeNiceClip-a_B1",
+                Site::Twitch,
+                Holds::Video,
+            ),
         ] {
             assert_eq!(post_of(url), Some((site, holds)), "{url}");
         }
@@ -1055,6 +1077,12 @@ mod tests {
             "https://www.facebook.com/media/set/?set=a.1015",
             "https://www.facebook.com/people/Someone/6157/",
             "https://www.facebook.com/groups/167/",
+            "https://www.twitch.tv/someone",
+            "https://www.twitch.tv/someone/clips",
+            "https://www.twitch.tv/someone/clip/",
+            "https://www.twitch.tv/videos/123456",
+            "https://clips.twitch.tv/",
+            "https://clips.twitch.tv/embed?clip=SomeNiceClip",
             "https://example.com/watch?v=1",
             "https://youtube.com.example.com/watch?v=1",
             "--exec=calc",
@@ -1446,6 +1474,13 @@ mod tests {
     fn downloads_facebook_post_with_video() {
         let url = "https://www.facebook.com/groups/1024490957622648/permalink/1396382447100162/";
         download_for_real("fb-post", url, 1, 0);
+    }
+
+    #[test]
+    #[ignore]
+    fn downloads_twitch_clip() {
+        let url = "https://clips.twitch.tv/FaintLightGullWholeWheat";
+        download_for_real("twitch", url, 1, 0);
     }
 
     #[test]
